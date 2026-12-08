@@ -28,6 +28,7 @@ from qdrant_client.models import (
 from sentence_transformers import SentenceTransformer
 
 from shared.partitions import collection_names_for_window
+from shared.ranking import merge_partition_hits, reciprocal_rank_fusion
 
 # ---------------------------------------------------------------------------
 # Config
@@ -148,30 +149,6 @@ def build_filter(req: SearchRequest) -> Filter:
     return Filter(must=conditions)
 
 
-def reciprocal_rank_fusion(
-    dense_results: list[Any],
-    sparse_results: list[Any],
-    k: int = 60,
-) -> list[tuple[str, float, dict[str, Any]]]:
-    """Merge ranked lists using RRF: score = 1/(k+rank_dense) + 1/(k+rank_sparse)."""
-    scores: dict[str, float] = {}
-    payloads: dict[str, dict[str, Any]] = {}
-
-    for rank, hit in enumerate(dense_results, start=1):
-        pid = str(hit.id)
-        scores[pid] = scores.get(pid, 0.0) + 1.0 / (k + rank)
-        payloads[pid] = hit.payload or {}
-
-    for rank, hit in enumerate(sparse_results, start=1):
-        pid = str(hit.id)
-        scores[pid] = scores.get(pid, 0.0) + 1.0 / (k + rank)
-        if pid not in payloads:
-            payloads[pid] = hit.payload or {}
-
-    ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-    return [(pid, score, payloads[pid]) for pid, score in ranked]
-
-
 def embed_query_dense(query: str) -> list[float]:
     vector = state.dense_model.encode(query)
     return vector.tolist()
@@ -253,8 +230,8 @@ async def search_partitions(
         asyncio.gather(*(dense_search(name) for name in collections)),
         asyncio.gather(*(sparse_search(name) for name in collections)),
     )
-    dense_hits = [hit for batch in dense_batches for hit in batch]
-    sparse_hits = [hit for batch in sparse_batches for hit in batch]
+    dense_hits = merge_partition_hits(dense_batches, limit)
+    sparse_hits = merge_partition_hits(sparse_batches, limit)
     return dense_hits, sparse_hits
 
 

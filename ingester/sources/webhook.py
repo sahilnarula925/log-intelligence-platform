@@ -7,12 +7,13 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator
+from typing import Any
+from collections.abc import Awaitable, Callable
 
 from aiohttp import web
 
 from shared.events import LogEvent, parse_timestamp
-from ingester.sources.base import LogSource
+from shared.streams import StreamFull
 
 logger = logging.getLogger(__name__)
 
@@ -45,15 +46,20 @@ def normalize_webhook_payload(raw: dict[str, Any]) -> LogEvent:
     )
 
 
-class WebhookSource(LogSource):
-    """Accepts POST /ingest and enqueues events via an internal asyncio queue."""
+class WebhookSource:
+    """Acknowledge HTTP requests only after the supplied durable writer returns."""
 
     name = "webhook"
 
-    def __init__(self, host: str, port: int) -> None:
+    def __init__(self, host: str, port: int,
+                 write_event: Callable[[LogEvent], Awaitable[None]],
+                 max_inflight: int = 100, write_timeout: float = 10.0) -> None:
         self.host = host
         self.port = port
-        self._queue: asyncio.Queue[LogEvent] = asyncio.Queue()
+        self.write_event = write_event
+        self.max_inflight = max_inflight
+        self.write_timeout = write_timeout
+        self._inflight = 0
         self._runner: web.AppRunner | None = None
 
     async def _handle_ingest(self, request: web.Request) -> web.Response:
@@ -67,11 +73,25 @@ class WebhookSource(LogSource):
 
         try:
             event = normalize_webhook_payload(payload)
-        except ValueError as exc:
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
-        await self._queue.put(event)
-        return web.json_response({"status": "accepted", "id": event.id})
+        if self._inflight >= self.max_inflight:
+            return web.json_response({"error": "too many ingestion requests"},
+                                     status=429, headers={"Retry-After": "1"})
+        self._inflight += 1
+        try:
+            await asyncio.wait_for(self.write_event(event), self.write_timeout)
+        except StreamFull as exc:
+            return web.json_response({"error": str(exc)}, status=429,
+                                     headers={"Retry-After": "1"})
+        except Exception:
+            logger.exception("[webhook] durable write failed")
+            return web.json_response({"error": "ingestion unavailable; retry later"},
+                                     status=503, headers={"Retry-After": "1"})
+        finally:
+            self._inflight -= 1
+        return web.json_response({"status": "accepted", "id": event.id}, status=202)
 
     async def _handle_health(self, _request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "source": "webhook"})
@@ -90,11 +110,9 @@ class WebhookSource(LogSource):
         if self._runner:
             await self._runner.cleanup()
 
-    async def stream(self) -> AsyncIterator[LogEvent]:
+    async def run(self) -> None:
         await self.start_server()
         try:
-            while True:
-                event = await self._queue.get()
-                yield event
+            await asyncio.Event().wait()
         finally:
             await self.stop_server()

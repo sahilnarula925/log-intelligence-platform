@@ -32,10 +32,29 @@ jobs:
       - run: npm test
   processor:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v7.0.1
       - run: docker build -f processor/Dockerfile -t log-processor:test .
       - run: >-
-          docker run --rm -v "$PWD/integration:/app/integration:ro"
+          docker run --rm --network host
+          -e REDIS_TEST_URL=redis://127.0.0.1:6379/0
+          -v "$PWD/integration:/app/integration:ro"
           --entrypoint python log-processor:test
           -m unittest discover -s integration -v
+  ingester:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: docker build -f ingester/Dockerfile -t log-ingester:test .
+      - run: >-
+          docker run --rm -v "$PWD/ingester_tests:/app/ingester_tests:ro"
+          --entrypoint python log-ingester:test
+          -m unittest discover -s ingester_tests -v

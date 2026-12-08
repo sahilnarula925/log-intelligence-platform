@@ -85,6 +85,26 @@ Template hashes do not identify dense vectors: unrelated errors or page edits mu
 
 Existing points indexed with template embeddings retain their old vectors. After upgrading, replay retained events through the processor or rebuild into a fresh `QDRANT_COLLECTION_PREFIX`. New cache keys bypass the old template cache; this does not automatically reindex historical points.
 
+### Reliable Ingestion and Recovery
+
+`POST http://localhost:8081/ingest` accepts a JSON object with a required `message` and optional `service`, `severity`, and `timestamp`:
+
+```bash
+curl -i http://localhost:8081/ingest \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"payment gateway timed out","service":"checkout","severity":"ERROR"}'
+```
+
+The response is `202` only after Redis acknowledges the stream append. A full backlog or exhausted HTTP write slots returns `429`; write failures or timeouts return `503`. Both retryable responses include `Retry-After: 1`. There is no in-memory acceptance queue. `WEBHOOK_MAX_INFLIGHT` bounds concurrent writes and `WEBHOOK_WRITE_TIMEOUT_SEC` bounds their duration.
+
+`STREAM_MAX_LEN` is a hard admission limit (minimum 2). At capacity, an atomic operation trims only entries older than every consumer group's pending/unread boundary. It refuses new events when no safe space exists, including when no group has begun consuming. Feed adapters retain the current event and retry instead of dropping it. A slow or abandoned consumer group intentionally prevents unsafe trimming; remove abandoned groups only after deciding their backlog is no longer needed.
+
+Processors reclaim stale pending entries on both raw and retry streams with `XAUTOCLAIM`. Set `PENDING_IDLE_MS` above the longest expected batch duration (default five minutes); shorter values can cause concurrent redelivery. Each process generates a unique consumer name unless `CONSUMER_NAME` is set explicitly. Use distinct names for replicas.
+
+Retry/DLQ transfer checks ownership and appends to the destination before acknowledging the source in one Redis operation. Future retries remain pending until due, and fresh logs receive processing time on every iteration. Delivery is at least once: a crash after indexing can replay a point, whose stable ID makes the Qdrant upsert idempotent. A timed-out HTTP write may also have reached Redis; reuse the original explicit timestamp, service, and message when retrying the same request. This is not a general idempotency-key API.
+
+Redis persistence still determines host-crash durability. Compose enables AOF with Redis's default fsync policy; an HTTP success is a Redis acknowledgment, not a promise that data has already been fsynced. Retry/DLQ history and Qdrant partitions still need a separate long-term retention policy.
+
 ## Benchmark
 
 With the stack running and at least a few thousand events ingested:
@@ -118,6 +138,16 @@ Processor regressions exercise `process_batch` with deterministic model and data
 docker build -f processor/Dockerfile -t log-processor:test .
 docker run --rm -v "$PWD/integration:/app/integration:ro" --entrypoint python \
   log-processor:test -m unittest discover -s integration -v
+```
+
+Real-Redis recovery tests run when `REDIS_TEST_URL` is set. GitHub CI provisions a Redis 7 service and runs these tests as well as the model-free processor regressions. To run them against an isolated local service from Docker Desktop, add `-e REDIS_TEST_URL=redis://host.docker.internal:6379/0` to the processor test command. Tests use randomly named keys and require a non-production Redis instance.
+
+HTTP ingestion regressions run in the ingester image:
+
+```bash
+docker build -f ingester/Dockerfile -t log-ingester:test .
+docker run --rm -v "$PWD/ingester_tests:/app/ingester_tests:ro" --entrypoint python \
+  log-ingester:test -m unittest discover -s ingester_tests -v
 ```
 
 ## Project Structure

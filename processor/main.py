@@ -27,6 +27,7 @@ from qdrant_client.models import (
 from sentence_transformers import SentenceTransformer
 
 from shared.events import redis_fields_to_event
+from shared.embeddings import dense_cache_key
 from shared.partitions import collection_name
 from shared.templates import extract_template
 
@@ -138,26 +139,18 @@ class Processor:
 
         self._known_collections.add(name)
 
-    async def get_cached_vector(self, tmpl_hash: str) -> list[float] | None:
+    async def get_cached_vector(self, cache_key: str) -> list[float] | None:
         assert self.redis is not None
-        cached = await self.redis.hget(self.settings.vector_cache_key, tmpl_hash)
+        cached = await self.redis.hget(self.settings.vector_cache_key, cache_key)
         if cached:
             return json.loads(cached)
         return None
 
-    async def cache_vector(self, tmpl_hash: str, vector: list[float]) -> None:
+    async def cache_vector(self, cache_key: str, vector: list[float]) -> None:
         assert self.redis is not None
         await self.redis.hset(
-            self.settings.vector_cache_key, tmpl_hash, json.dumps(vector)
+            self.settings.vector_cache_key, cache_key, json.dumps(vector)
         )
-
-    async def is_seen_template(self, tmpl_hash: str) -> bool:
-        assert self.redis is not None
-        return bool(await self.redis.sismember(self.settings.dedup_set_key, tmpl_hash))
-
-    async def mark_template_seen(self, tmpl_hash: str) -> None:
-        assert self.redis is not None
-        await self.redis.sadd(self.settings.dedup_set_key, tmpl_hash)
 
     def embed_dense_batch(self, texts: list[str]) -> list[list[float]]:
         assert self.dense_model is not None
@@ -216,28 +209,31 @@ class Processor:
         ]
         tmpl_hashes = [template_hash(t) for t in templates]
 
+        # Templates group events, but only identical full messages may share
+        # dense vectors. The versioned/model-specific keys also bypass vectors
+        # written by the old template-based cache.
+        cache_keys = [
+            dense_cache_key(e["message"], self.settings.embedding_model)
+            for e in events
+        ]
         needs_embed: list[tuple[int, str, str]] = []
         dense_vectors: list[list[float] | None] = [None] * len(events)
 
-        for i, (tmpl, th) in enumerate(zip(templates, tmpl_hashes)):
-            if await self.is_seen_template(th):
-                cached = await self.get_cached_vector(th)
-                if cached:
-                    dense_vectors[i] = cached
-                    self.dedup_hits += 1
-                    await self.redis.hincrby("stats:dedup_hits", "count", 1)
-                else:
-                    needs_embed.append((i, tmpl, th))
+        for i, (event, cache_key) in enumerate(zip(events, cache_keys)):
+            cached = await self.get_cached_vector(cache_key)
+            if cached is not None:
+                dense_vectors[i] = cached
+                self.dedup_hits += 1
+                await self.redis.hincrby("stats:dedup_hits", "count", 1)
             else:
-                await self.mark_template_seen(th)
-                needs_embed.append((i, tmpl, th))
+                needs_embed.append((i, event["message"], cache_key))
 
         if needs_embed:
             unique: dict[str, tuple[str, list[int]]] = {}
-            for idx, tmpl, th in needs_embed:
-                if th not in unique:
-                    unique[th] = (tmpl, [])
-                unique[th][1].append(idx)
+            for idx, message, cache_key in needs_embed:
+                if cache_key not in unique:
+                    unique[cache_key] = (message, [])
+                unique[cache_key][1].append(idx)
 
             texts = [v[0] for v in unique.values()]
             loop = asyncio.get_event_loop()
@@ -252,8 +248,8 @@ class Processor:
                 f"{embed_ms:.2f}",
             )
 
-            for (th, (_, indices)), vec in zip(unique.items(), embedded):
-                await self.cache_vector(th, vec)
+            for (cache_key, (_, indices)), vec in zip(unique.items(), embedded):
+                await self.cache_vector(cache_key, vec)
                 for idx in indices:
                     dense_vectors[idx] = vec
 

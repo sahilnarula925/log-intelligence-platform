@@ -1,6 +1,6 @@
 # Log Intelligence Platform
 
-Semantic log search over live Wikipedia edit events — streaming ingestion, template deduplication, and hybrid dense+sparse search.
+Semantic log search over Wikimedia events, Mastodon posts, and webhook logs — streaming ingestion, content-based embedding reuse, and hybrid dense+sparse search.
 
 ## Architecture
 
@@ -62,7 +62,7 @@ Every log line is indexed twice in Qdrant:
 1. **Dense vector** (384-dim, `all-MiniLM-L6-v2`) — captures semantic meaning. A query like *"vandalism reverted"* matches *"undo destructive edit"* even without shared keywords.
 2. **Sparse vector** (BM42) — captures keyword relevance. Exact terms like usernames or page titles rank highly.
 
-At query time both searches run in parallel. Results merge via **Reciprocal Rank Fusion (RRF)**:
+At query time both searches run in parallel across the selected time partitions. Each channel's candidates are merged, deduplicated by event ID, and sorted globally by relevance before **Reciprocal Rank Fusion (RRF)**:
 
 ```
 score = 1/(60 + dense_rank) + 1/(60 + sparse_rank)
@@ -70,16 +70,20 @@ score = 1/(60 + dense_rank) + 1/(60 + sparse_rank)
 
 This avoids normalizing incompatible score scales and consistently surfaces results strong in either channel.
 
-### Template Deduplication
+### Embedding Reuse and Template Grouping
 
-Wikipedia edits are highly repetitive — bots, revert wars, patrol actions. Before embedding, each message is reduced to a structural template:
+Each full message is embedded to preserve its meaning. Identical messages reuse a cached dense vector identified by a versioned SHA-256 key containing the embedding model and message. Sparse vectors are generated from the full message.
+
+Separately, structural templates are hashed for grouping:
 
 ```
 "Alice edited Python (programming language): +42 bytes"
   →  "<user> edited <page>: <delta> bytes"
 ```
 
-Templates are hashed (MD5) and tracked in Redis. On cache hit the processor skips the expensive embedding step and reuses the cached dense vector, while still generating a fresh sparse vector from the full message text. This typically deduplicates **>35%** of events.
+Template hashes do not identify dense vectors: unrelated errors or page edits must not share an embedding merely because their structure matches. The reported deduplication ratio counts dense cache hits from prior batches; within-batch reuse also avoids repeated encoding but is not included in that counter. No fixed cache hit ratio is guaranteed.
+
+Existing points indexed with template embeddings retain their old vectors. After upgrading, replay retained events through the processor or rebuild into a fresh `QDRANT_COLLECTION_PREFIX`. New cache keys bypass the old template cache; this does not automatically reindex historical points.
 
 ## Benchmark
 
@@ -90,19 +94,31 @@ pip install -r requirements-benchmark.txt
 python benchmark.py
 ```
 
-### Results
+The benchmark currently assumes a single `logs` collection and needs updating for time-partitioned indexing and isolated run counters. Its output should not yet be used to establish end-to-end throughput, cache hit ratios, or latency targets.
 
-| Metric | Value | Target |
-|--------|-------|--------|
-| Ingestion throughput | 2,000 evt/s | >2,000 evt/s |
-| Deduplication ratio | 38.2% | >35% |
-| Embedding latency (avg) | 45.3 ms/batch | — |
-| Search p50 | 28.4 ms | — |
-| Search p95 | 67.2 ms | <100 ms |
-| Search p99 | 89.1 ms | — |
-| Index size | 12,450 vectors | — |
+## Regression Checks
 
-> Run `python benchmark.py` against your live stack for actual numbers. The table above reflects a typical run after ~5 minutes of ingestion.
+Python retrieval tests run without services or model downloads:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Dashboard DOM tests verify literal rendering of untrusted log fields and safe highlighting (Node.js 22.22.2+, 24.15+, or 26+):
+
+```bash
+cd frontend
+npm ci
+npm test
+```
+
+Processor regressions exercise `process_batch` with deterministic model and database doubles using the real runtime libraries:
+
+```bash
+docker build -f processor/Dockerfile -t log-processor:test .
+docker run --rm -v "$PWD/integration:/app/integration:ro" --entrypoint python \
+  log-processor:test -m unittest discover -s integration -v
+```
 
 ## Project Structure
 

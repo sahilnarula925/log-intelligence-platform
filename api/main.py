@@ -11,7 +11,8 @@ from typing import Any
 
 import redis.asyncio as aioredis
 from fastembed import SparseTextEmbedding
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -29,6 +30,8 @@ from sentence_transformers import SentenceTransformer
 
 from shared.partitions import collection_names_for_window
 from shared.ranking import merge_partition_hits, reciprocal_rank_fusion
+from api.event_routes import create_event_router
+from api.queue_routes import create_queue_router
 
 # ---------------------------------------------------------------------------
 # Config
@@ -47,6 +50,12 @@ class Settings(BaseSettings):
     rrf_k: int = 60
     api_host: str = "0.0.0.0"
     api_port: int = 8000
+    redis_stream_key: str = "logs:raw"
+    retry_stream_key: str = "logs:retry"
+    dlq_stream_key: str = "logs:dlq"
+    retry_consumer_group: str = "processors-retry"
+    dlq_replay_key: str = "logs:dlq:replayed"
+    stream_max_len: int = Field(default=10_000, ge=2)
 
 
 settings = Settings()
@@ -66,6 +75,8 @@ class SearchRequest(BaseModel):
 
 
 class SearchResult(BaseModel):
+    id: str
+    collection: str
     message: str
     service: str
     severity: str
@@ -120,6 +131,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(create_event_router(state, settings))
+app.include_router(create_queue_router(state, settings))
+
+
+@app.exception_handler(aioredis.RedisError)
+async def redis_unavailable(_request: Request, _exc: aioredis.RedisError):
+    return JSONResponse(status_code=503, content={"detail": "Redis is unavailable; retry later"})
 
 
 # ---------------------------------------------------------------------------
@@ -209,22 +227,28 @@ async def search_partitions(
         return [], []
 
     async def dense_search(name: str) -> list[Any]:
-        return await state.qdrant.search(
+        hits = await state.qdrant.search(
             collection_name=name,
             query_vector=NamedVector(name="dense", vector=dense_vec),
             query_filter=query_filter,
             limit=limit,
-            with_payload=True,
+            with_payload=["message", "service", "severity", "source", "timestamp"],
         )
+        for hit in hits:
+            hit.payload = {**(hit.payload or {}), "_collection": name}
+        return hits
 
     async def sparse_search(name: str) -> list[Any]:
-        return await state.qdrant.search(
+        hits = await state.qdrant.search(
             collection_name=name,
             query_vector=NamedSparseVector(name="sparse", vector=sparse_vec),
             query_filter=query_filter,
             limit=limit,
-            with_payload=True,
+            with_payload=["message", "service", "severity", "source", "timestamp"],
         )
+        for hit in hits:
+            hit.payload = {**(hit.payload or {}), "_collection": name}
+        return hits
 
     dense_batches, sparse_batches = await asyncio.gather(
         asyncio.gather(*(dense_search(name) for name in collections)),
@@ -289,6 +313,8 @@ async def search(req: SearchRequest) -> SearchResponse:
 
     results = [
         SearchResult(
+            id=pid,
+            collection=p.get("_collection", ""),
             message=p.get("message", ""),
             service=p.get("service", ""),
             severity=p.get("severity", ""),
@@ -296,7 +322,7 @@ async def search(req: SearchRequest) -> SearchResponse:
             timestamp=p.get("timestamp", ""),
             score=round(score, 4),
         )
-        for _, score, p in top
+        for pid, score, p in top
     ]
 
     query_ms = (time.perf_counter() - t0) * 1000

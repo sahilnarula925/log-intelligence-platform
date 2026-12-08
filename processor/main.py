@@ -9,7 +9,7 @@ import logging
 import time
 import uuid
 from functools import partial
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -177,16 +177,21 @@ class Processor:
         stream_key: str,
         group: str,
         messages: list[tuple[str, dict[str, str]]],
+        failure_reason: str | None = None,
     ) -> None:
         assert self.redis is not None
 
         for msg_id, fields in messages:
+            fields = dict(fields)
+            fields.setdefault("original_msg_id", msg_id)
+            if failure_reason:
+                fields["last_error"] = failure_reason[:2000]
+                fields["failed_at"] = datetime.now(timezone.utc).isoformat()
             retry_count = int(fields.get("retry_count", "0")) + 1
             if retry_count > self.settings.max_retries:
                 dlq_fields = dict(fields)
                 dlq_fields["retry_count"] = str(retry_count)
                 dlq_fields["failed_from"] = stream_key
-                dlq_fields["original_msg_id"] = msg_id
                 moved = await move_pending(
                     self.redis, stream_key, self.settings.dlq_stream_key, group,
                     msg_id, self.settings.consumer_name, dlq_fields,
@@ -293,6 +298,8 @@ class Processor:
                     "message": event["message"],
                     "source": event.get("source", "unknown"),
                     "template_hash": th,
+                    "event_id": event["id"],
+                    "raw": event["raw"],
                 },
             )
             points_by_collection.setdefault(coll, []).append(point)
@@ -357,12 +364,13 @@ class Processor:
             await self.process_batch(messages)
             for msg_id, _ in messages:
                 await self.redis.xack(stream_key, group, msg_id)
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "Batch processing failed (%d messages), enqueueing retry",
                 len(messages),
             )
-            await self.enqueue_retry(stream_key, group, messages)
+            await self.enqueue_retry(stream_key, group, messages,
+                                     failure_reason=f"{type(exc).__name__}: {exc}")
             await asyncio.sleep(1)
 
     async def consume_once(self) -> None:

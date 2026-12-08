@@ -175,3 +175,35 @@ Key variables: `REDIS_URL`, `QDRANT_URL`, `BATCH_SIZE`, `EMBED_BATCH_SIZE`, `RRF
 ## UI
 
 Open http://localhost:3000 for the search dashboard — dark terminal theme, live stats bar, severity filters, and query-term highlighting.
+
+### Event details and surrounding logs
+
+Expand any search result to inspect its event ID, partition, metadata, and original JSON. The processor retains raw payloads for newly indexed events; older points remain readable but show an explanation when raw JSON is unavailable. Re-ingest an older event to populate its raw payload.
+
+Details show up to ten events before and ten after the selected timestamp, from the same service and source within five minutes, ordered chronologically across time partitions. The selected event is highlighted. Timestamp indexes are created lazily on the relevant collections, so the first expansion can take longer.
+
+The API exposes `GET /events/{point_uuid}?collection=logs_...`. Optional `context_limit` (1–50 per side) and `window_seconds` (1–3600 per side) control context. `/search` returns the point `id` and `collection` needed for this call. Raw payloads are fetched on expansion rather than included in every search result.
+
+### Retry and dead-letter management
+
+The **Delivery queues** panel shows failure reasons, retry counts, scheduled retry times, stored payloads, and paginated history. The retry view distinguishes undelivered, pending, and completed deliveries; completed stream history is not presented as active work. Retries execute automatically.
+
+In the dead-letter view, select up to 50 failed entries and click **Replay selected** after resolving the underlying processing issue. The API validates stored events, resets retry counts, and atomically enqueues them into the raw stream while recording a replay marker. Concurrent or repeated requests for the same DLQ entry return the existing replay result instead of creating another delivery. Original event IDs and timestamps are preserved; historical events will still fall outside a recent search window.
+
+DLQ entries remain visible as replay history. A replay that fails processing can create a new DLQ entry with its own retry history. Malformed stored events cannot be replayed until their underlying data issue is resolved. Older failures may lack failure-reason metadata.
+
+API endpoints:
+
+- `GET /queues/retry` and `GET /queues/dlq`: newest-first history with optional `limit` (1–100) and exclusive `cursor`; continue using the returned `next_cursor`.
+- `POST /queues/dlq/replay` with `{"ids":["1234567890-0"]}`: per-entry results (`replayed`, `already_replayed`, `full`, `invalid`, or `not_found`). Partial failures do not block valid entries. A `full` result leaves the entry available for replay later.
+
+`DLQ_REPLAY_KEY` configures the Redis replay-marker hash. Preserve markers alongside retained DLQ history to retain duplicate-replay protection. These operator endpoints share the existing local dashboard's access model; authentication and tenant isolation remain separate roadmap work.
+
+API regressions use Qdrant's local query engine plus an isolated Redis service:
+
+```bash
+docker build -f api/Dockerfile -t log-api:test .
+docker run --rm -e REDIS_TEST_URL=redis://host.docker.internal:6379/0 \
+  -v "$PWD/api_tests:/app/api_tests:ro" --entrypoint python \
+  log-api:test -m unittest discover -s api_tests -v
+```

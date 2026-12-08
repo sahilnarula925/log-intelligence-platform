@@ -183,6 +183,22 @@
       color: var(--muted);
       padding: 40px;
     }
+    details { margin-top: 12px; }
+    summary { cursor: pointer; color: var(--accent); }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto;
+          padding: 12px; background: var(--bg); border: 1px solid var(--border); margin: 10px 0; }
+    h2 { font-size: 16px; margin-bottom: 12px; }
+    h3 { font-size: 13px; margin-top: 16px; }
+    .context-results { margin-top: 10px; }
+    .context-anchor { border-color: var(--accent); }
+    .context-anchor > strong { color: var(--accent); }
+    #queue-panel { margin-top: 36px; padding-top: 24px; border-top: 1px solid var(--border); }
+    .queue-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+    .queue-error { color: var(--error); overflow-wrap: anywhere; }
+    #queue-feedback { overflow-wrap: anywhere; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    [hidden] { display: none !important; }
+    .result-header, .filters, .stats-bar { flex-wrap: wrap; }
   </style>
 </head>
 <body>
@@ -226,10 +242,25 @@
 
     <div class="meta" id="search-meta"></div>
     <ul class="results" id="results"></ul>
+    <section id="queue-panel" aria-labelledby="queue-heading">
+      <h2 id="queue-heading">Delivery queues</h2>
+      <div class="queue-controls">
+        <label for="queue-kind">Inspect</label>
+        <select id="queue-kind"><option value="dlq">Dead letters</option><option value="retry">Retry queue</option></select>
+        <button type="button" id="queue-refresh">Refresh</button>
+        <button type="button" id="queue-select-all">Select visible</button>
+        <button type="button" id="queue-replay" disabled>Replay selected (0)</button>
+      </div>
+      <p class="meta" id="queue-status" role="status"></p>
+      <p class="meta" id="queue-feedback" role="status"></p>
+      <ul class="results" id="queue-results"></ul>
+      <button type="button" id="queue-more" hidden>Load older entries</button>
+    </section>
   </main>
 
   <script type="module">
     import { renderResult } from "./render.js";
+    import { loadEventDetails, mountQueuePanel } from "./operations.js";
     const API = "/api";
     const ALL_SOURCES = ["wikimedia", "mastodon", "webhook"];
 
@@ -317,7 +348,7 @@
           return;
         }
 
-        list.replaceChildren(...data.results.map(r => renderResult(r, query)));
+        list.replaceChildren(...data.results.map(r => renderResult(r, query, { loadDetails: loadEventDetails })));
       } catch (err) {
         meta.textContent = "Search failed — is the API running?";
       }
@@ -329,6 +360,7 @@
     });
 
     fetchStats();
+    mountQueuePanel(document.getElementById("queue-panel")).load();
     setInterval(fetchStats, 5000);
   </script>
 </body>

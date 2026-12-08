@@ -141,9 +141,11 @@ class StreamRecoveryTests(unittest.IsolatedAsyncioTestCase):
         mid = await self.redis.xadd(stream, fields)
         await self.redis.xreadgroup(group, self.settings.consumer_name, {stream: ">"})
         with self.assertLogs("processor.main", level="WARNING"):
-            await self.processor.enqueue_retry(stream, group, [(mid, fields)])
+            await self.processor.enqueue_retry(stream, group, [(mid, fields)], failure_reason="RuntimeError: indexing failed")
         dlq = await self.redis.xrange(self.settings.dlq_stream_key)
         self.assertEqual(dlq[0][1]["original_msg_id"], mid)
+        self.assertEqual(dlq[0][1]["last_error"], "RuntimeError: indexing failed")
+        self.assertIn("failed_at", dlq[0][1])
         self.assertEqual((await self.redis.xpending(stream, group))["pending"], 0)
 
 

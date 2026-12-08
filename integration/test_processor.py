@@ -56,6 +56,8 @@ class ProcessorEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         points = self.processor.qdrant.upsert.call_args.kwargs["points"]
         self.assertNotEqual(points[0].vector["dense"], points[1].vector["dense"])
         self.assertEqual(points[0].payload["template_hash"], points[1].payload["template_hash"])
+        self.assertEqual(points[0].payload["event_id"], self.batch(messages)[0][1]["id"])
+        self.assertEqual(points[0].payload["raw"], {})
 
     async def test_duplicate_messages_in_batch_are_encoded_once(self):
         message = "[ERROR] checkout: payment timeout"

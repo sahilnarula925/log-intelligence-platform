@@ -228,7 +228,8 @@
     <ul class="results" id="results"></ul>
   </main>
 
-  <script>
+  <script type="module">
+    import { renderResult } from "./render.js";
     const API = "/api";
     const ALL_SOURCES = ["wikimedia", "mastodon", "webhook"];
 
@@ -272,15 +273,6 @@
       return checked;
     }
 
-    function highlightTerms(text, query) {
-      const words = query.split(/\s+/).filter(w => w.length > 2);
-      if (!words.length) return text;
-      const pattern = new RegExp("(" + words.map(w =>
-        w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-      ).join("|") + ")", "gi");
-      return text.replace(pattern, "<mark>$1</mark>");
-    }
-
     async function doSearch() {
       const query = document.getElementById("search-input").value.trim();
       if (!query) return;
@@ -313,6 +305,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
+        if (!resp.ok) throw new Error(`Search returned ${resp.status}`);
         const data = await resp.json();
 
         document.getElementById("stat-latency").textContent = data.query_ms + "ms";
@@ -324,18 +317,7 @@
           return;
         }
 
-        list.innerHTML = data.results.map(r => `
-          <li class="result">
-            <div class="result-header">
-              <span class="badge ${r.severity}">${r.severity}</span>
-              <span class="badge source">${r.source || "unknown"}</span>
-              <span class="timestamp">${r.timestamp}</span>
-              <span class="service">${r.service}</span>
-              <span class="score">${r.score.toFixed(4)}</span>
-            </div>
-            <div class="message">${highlightTerms(r.message, query)}</div>
-          </li>
-        `).join("");
+        list.replaceChildren(...data.results.map(r => renderResult(r, query)));
       } catch (err) {
         meta.textContent = "Search failed — is the API running?";
       }

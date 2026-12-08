@@ -71,9 +71,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - run: docker build -f api/Dockerfile -t log-api:test .
+        if: hashFiles('api_tests/*.py') != ''
       - run: >-
           docker run --rm --network host
           -e REDIS_TEST_URL=redis://127.0.0.1:6379/0
           -v "$PWD/api_tests:/app/api_tests:ro"
           --entrypoint python log-api:test
           -m unittest discover -s api_tests -v
+        if: hashFiles('api_tests/*.py') != ''

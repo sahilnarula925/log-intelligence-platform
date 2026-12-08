@@ -12,7 +12,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    if: github.repository == 'sahilnarula925/log-intelligence-platform' && github.event.repository.private == false && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Verify promotion permissions without modifying master
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MASTER: ${{ vars.DELAYED_MASTER_BASE }}
+        run: bash .github/scripts/check-promotion-permission.sh
   promote:
+    needs: preflight
     if: github.repository == 'sahilnarula925/log-intelligence-platform' && github.event.repository.private == false && github.event.deleted == false
     environment: delayed-master-update
     runs-on: ubuntu-24.04
@@ -29,7 +46,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PROMOTION_SHA: ${{ github.sha }}
-          EXPECTED_MASTER: a572eb09b14ec2ccbb31b03b708ba8f9354a574c
+          EXPECTED_MASTER: ${{ vars.DELAYED_MASTER_BASE }}
           FEATURE_SHA: afac05b1b9598b73d4f3df6b82066fb391839c50
           NOT_BEFORE_EPOCH: '1796777750'
         run: bash .github/scripts/promote-scheduled.sh

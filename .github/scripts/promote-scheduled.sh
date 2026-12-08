@@ -32,6 +32,7 @@ fi
 [[ "$current" == "$EXPECTED_MASTER" ]] || fail 'Master changed since scheduling; manual review is required.'
 git merge-base --is-ancestor "$FEATURE_SHA" "$PROMOTION_SHA" || fail 'Scheduled commit does not contain the intended features.'
 git merge-base --is-ancestor "$EXPECTED_MASTER" "$PROMOTION_SHA" || fail 'Update would not be a fast-forward.'
+git diff --quiet "$EXPECTED_MASTER" "$PROMOTION_SHA" -- .github/workflows || fail 'Workflow files differ from the approved scheduler setup.'
 
 conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?head_sha=$PROMOTION_SHA&event=push&per_page=10" \
   --jq '.workflow_runs[0].conclusion // "pending"')

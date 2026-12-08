@@ -15,6 +15,7 @@ from typing import Any
 import redis.asyncio as aioredis
 from fastembed import SparseTextEmbedding
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
     Distance,
@@ -30,6 +31,7 @@ from shared.events import redis_fields_to_event
 from shared.embeddings import dense_cache_key
 from shared.partitions import collection_name
 from shared.templates import extract_template
+from shared.streams import move_pending
 
 logging.basicConfig(
     level=logging.INFO,
@@ -57,11 +59,12 @@ class Settings(BaseSettings):
     retry_stream_key: str = "logs:retry"
     dlq_stream_key: str = "logs:dlq"
     consumer_group: str = "processors"
-    consumer_name: str = "processor-1"
+    consumer_name: str = Field(default_factory=lambda: f"processor-{uuid.uuid4().hex[:12]}")
     retry_consumer_group: str = "processors-retry"
-    batch_size: int = 50
+    batch_size: int = Field(default=50, gt=0)
     embed_batch_size: int = 32
-    max_retries: int = 5
+    max_retries: int = Field(default=5, ge=0)
+    pending_idle_ms: int = Field(default=300_000, gt=0)
     dedup_set_key: str = "seen:templates"
     vector_cache_key: str = "cache:vectors"
     embedding_model: str = "all-MiniLM-L6-v2"
@@ -78,6 +81,8 @@ class Processor:
         self.total_processed = 0
         self.dedup_hits = 0
         self._known_collections: set[str] = set()
+        self._claim_cursors: dict[str, str] = {}
+        self._pending_cursors: dict[str, str] = {}
 
     async def connect(self) -> None:
         self.redis = aioredis.from_url(
@@ -182,23 +187,29 @@ class Processor:
                 dlq_fields["retry_count"] = str(retry_count)
                 dlq_fields["failed_from"] = stream_key
                 dlq_fields["original_msg_id"] = msg_id
-                await self.redis.xadd(self.settings.dlq_stream_key, dlq_fields)
-                await self.redis.hincrby("stats:dlq_total", "count", 1)
-                logger.warning(
-                    "Moved message to DLQ after %d attempts (id=%s)",
-                    retry_count,
-                    fields.get("id", "?"),
+                moved = await move_pending(
+                    self.redis, stream_key, self.settings.dlq_stream_key, group,
+                    msg_id, self.settings.consumer_name, dlq_fields,
                 )
+                if moved:
+                    await self.redis.hincrby("stats:dlq_total", "count", 1)
+                    logger.warning(
+                        "Moved message to DLQ after %d attempts (id=%s)",
+                        retry_count,
+                        fields.get("id", "?"),
+                    )
             else:
                 retry_fields = dict(fields)
                 retry_fields["retry_count"] = str(retry_count)
                 retry_fields["retry_after"] = str(
                     int(time.time()) + min(2 ** retry_count, 60)
                 )
-                await self.redis.xadd(self.settings.retry_stream_key, retry_fields)
-                await self.redis.hincrby("stats:retry_total", "count", 1)
-
-            await self.redis.xack(stream_key, group, msg_id)
+                moved = await move_pending(
+                    self.redis, stream_key, self.settings.retry_stream_key, group,
+                    msg_id, self.settings.consumer_name, retry_fields,
+                )
+                if moved:
+                    await self.redis.hincrby("stats:retry_total", "count", 1)
 
     async def process_batch(self, messages: list[tuple[str, dict[str, str]]]) -> None:
         assert self.redis is not None and self.qdrant is not None
@@ -301,35 +312,39 @@ class Processor:
         retry_mode: bool = False,
     ) -> list[tuple[str, dict[str, str]]]:
         assert self.redis is not None
+        messages: dict[str, dict[str, str]] = {}
+        # Deferred retries stay pending until due; scan our pending history in
+        # bounded pages rather than acknowledging/reinserting future messages.
+        if retry_mode:
+            pending = await self.redis.xreadgroup(
+                groupname=group, consumername=self.settings.consumer_name,
+                streams={stream_key: self._pending_cursors.get(stream_key, "0")},
+                count=self.settings.batch_size,
+            )
+            entries = [entry for _, batch in pending for entry in batch]
+            self._pending_cursors[stream_key] = entries[-1][0] if entries else "0"
+            messages.update(entries)
+
+        cursor, recovered, *_ = await self.redis.xautoclaim(
+            stream_key, group, self.settings.consumer_name,
+            min_idle_time=self.settings.pending_idle_ms,
+            start_id=self._claim_cursors.get(stream_key, "0-0"),
+            count=self.settings.batch_size,
+        )
+        self._claim_cursors[stream_key] = cursor
+        messages.update(recovered)
         result = await self.redis.xreadgroup(
             groupname=group,
             consumername=self.settings.consumer_name,
             streams={stream_key: ">"},
             count=self.settings.batch_size,
-            block=2000 if retry_mode else 5000,
+            block=None if retry_mode or messages else 1000,
         )
-        if not result:
-            return []
-
-        now = int(time.time())
-        messages: list[tuple[str, dict[str, str]]] = []
-        deferred: list[tuple[str, dict[str, str]]] = []
-
         for _, entries in result:
-            for msg_id, fields in entries:
-                if retry_mode:
-                    retry_after = int(fields.get("retry_after", "0"))
-                    if retry_after > now:
-                        deferred.append((msg_id, fields))
-                        continue
-                messages.append((msg_id, fields))
-
-        # Re-enqueue deferred retry messages so they aren't stuck in pending forever.
-        for msg_id, fields in deferred:
-            await self.redis.xack(stream_key, group, msg_id)
-            await self.redis.xadd(stream_key, fields)
-
-        return messages
+            messages.update(entries)
+        now = int(time.time())
+        return [(msg_id, fields) for msg_id, fields in messages.items()
+                if not retry_mode or int(fields.get("retry_after", "0")) <= now]
 
     async def handle_batch(
         self,
@@ -350,37 +365,27 @@ class Processor:
             await self.enqueue_retry(stream_key, group, messages)
             await asyncio.sleep(1)
 
+    async def consume_once(self) -> None:
+        # Process both queues on each turn so retries cannot starve new logs.
+        for stream, group, retry_mode in [
+            (self.settings.retry_stream_key, self.settings.retry_consumer_group, True),
+            (self.settings.redis_stream_key, self.settings.consumer_group, False),
+        ]:
+            batch = await self.read_batch(stream, group, retry_mode=retry_mode)
+            if batch:
+                await self.handle_batch(stream, group, batch)
+
     async def run(self) -> None:
         await self.connect()
         logger.info("Processor started, waiting for events...")
 
         while True:
-            # Prefer retry queue when it has work.
-            retry_batch = await self.read_batch(
-                self.settings.retry_stream_key,
-                self.settings.retry_consumer_group,
-                retry_mode=True,
-            )
-            if retry_batch:
-                await self.handle_batch(
-                    self.settings.retry_stream_key,
-                    self.settings.retry_consumer_group,
-                    retry_batch,
-                )
+            try:
+                await self.consume_once()
+            except aioredis.RedisError:
+                logger.exception("Redis unavailable; pending work will be recovered")
+                await asyncio.sleep(1)
                 continue
-
-            batch = await self.read_batch(
-                self.settings.redis_stream_key,
-                self.settings.consumer_group,
-            )
-            if not batch:
-                continue
-
-            await self.handle_batch(
-                self.settings.redis_stream_key,
-                self.settings.consumer_group,
-                batch,
-            )
 
             if self.total_processed and self.total_processed % 500 == 0:
                 ratio = (
@@ -398,7 +403,13 @@ class Processor:
 async def main() -> None:
     settings = Settings()
     processor = Processor(settings)
-    await processor.run()
+    try:
+        await processor.run()
+    finally:
+        if processor.redis:
+            await processor.redis.aclose()
+        if processor.qdrant:
+            await processor.qdrant.close()
 
 
 if __name__ == "__main__":

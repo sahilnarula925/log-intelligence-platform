@@ -1,5 +1,13 @@
 # Log Intelligence Platform
 
+Foundation improvements are being prepared as six separately tested milestones:
+benchmark repair, durable metrics, retention, validation, configuration, and
+malformed-event isolation. The December 19–24, 2026 rollout publishes one
+milestone per day. GitHub-hosted wait timers perform the delayed updates; the
+laptop does not need to remain online. Each update requires passing CI and the
+expected previous milestone on `master`, and uses a standard runner in this
+public repository with no paid service or artifact storage.
+
 Semantic log search over Wikimedia events, Mastodon posts, and webhook logs — streaming ingestion, content-based embedding reuse, and hybrid dense+sparse search.
 
 ## Architecture

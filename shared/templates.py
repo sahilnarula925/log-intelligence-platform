@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-WIKIMEDIA_PATTERN = re.compile(r"^(.+?) edited (.+?): \+(\d+) bytes$")
+WIKIMEDIA_PATTERN = re.compile(r"^(.+?) edited (.+?): [+-](\d+) bytes$")
 MASTODON_PATTERN = re.compile(r"^@(.+?) posted on Mastodon:")
 WEBHOOK_PATTERN = re.compile(r"^\[(INFO|WARN|ERROR|DEBUG)\] (.+?): (.+)$")
 

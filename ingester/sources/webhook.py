@@ -12,30 +12,38 @@ from collections.abc import Awaitable, Callable
 
 from aiohttp import web
 
-from shared.events import LogEvent, parse_timestamp
+from shared.events import LogEvent, parse_timestamp, validate_log_event
 from shared.streams import StreamFull
 
 logger = logging.getLogger(__name__)
 
 
 def normalize_webhook_payload(raw: dict[str, Any]) -> LogEvent:
-    message = str(raw.get("message", "")).strip()
+    if not isinstance(raw.get("message"), str):
+        raise ValueError("message must be a string")
+    message = raw["message"].strip()
     if not message:
         raise ValueError("message is required")
 
     ts = raw.get("timestamp", datetime.now(timezone.utc))
-    service = str(raw.get("service", "webhook"))
-    severity = str(raw.get("severity", "INFO")).upper()
+    service = raw.get("service", "webhook")
+    if not isinstance(service, str):
+        raise ValueError("service must be a string")
+    service = service.strip()
+    severity = raw.get("severity", "INFO")
+    if not isinstance(severity, str):
+        raise ValueError("severity must be a string")
+    severity = severity.upper()
     if severity not in {"INFO", "WARN", "ERROR", "DEBUG"}:
-        severity = "INFO"
+        raise ValueError("unsupported severity")
 
     timestamp = parse_timestamp(ts)
     event_id = hashlib.sha256(
-        f"webhook:{service}:{message}{timestamp.isoformat()}".encode()
+        json.dumps(["webhook", service, severity, message, timestamp.isoformat()]).encode()
     ).hexdigest()
     formatted = f"[{severity}] {service}: {message}"
 
-    return LogEvent(
+    return validate_log_event(LogEvent(
         id=event_id,
         timestamp=timestamp,
         service=service,
@@ -43,7 +51,7 @@ def normalize_webhook_payload(raw: dict[str, Any]) -> LogEvent:
         message=formatted,
         source="webhook",
         raw=raw,
-    )
+    ))
 
 
 class WebhookSource:

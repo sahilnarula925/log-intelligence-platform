@@ -13,8 +13,8 @@ def partition_key(ts: datetime, granularity: str = "hour") -> str:
         ts = ts.astimezone(timezone.utc)
 
     if granularity == "day":
-        return ts.strftime("%Y%m%d")
-    return ts.strftime("%Y%m%d%H")
+        return f"{ts.year:04d}{ts.month:02d}{ts.day:02d}"
+    return f"{ts.year:04d}{ts.month:02d}{ts.day:02d}{ts.hour:02d}"
 
 
 def collection_name(prefix: str, ts: datetime, granularity: str = "hour") -> str:

@@ -156,6 +156,15 @@ automatic sweeps; vector keys still have individual TTLs. Only strictly named,
 wholly expired time partitions are dropped, and the legacy collection is cleaned
 by its timestamp filter. Existing unbounded cache hashes receive a migration TTL.
 
+Search inputs are bounded: query text is 1–4096 characters, time windows are
+positive and at most 168 hours, result limits are 1–100, and source/severity
+lists must contain valid nonblank values. DEBUG is supported in the dashboard.
+Partition fan-out is bounded by `SEARCH_PARTITION_CONCURRENCY` (default 8).
+All accepted timestamps normalize to UTC; invalid, non-finite, and unsupported
+timestamp values are rejected. Event IDs, raw JSON objects, and field lengths
+are validated consistently. Wikimedia IDs use upstream IDs scoped by wiki,
+and byte deletions retain their negative sign.
+
 ## Regression Checks
 
 Python retrieval tests run without services or model downloads:

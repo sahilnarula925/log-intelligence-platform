@@ -43,7 +43,10 @@ def create_event_router(state, settings):
             raise HTTPException(404, "Event not found")
         point = points[0]
         record = event_record(point, collection)
-        timestamp = parse_timestamp(record["timestamp"]).astimezone(timezone.utc)
+        try:
+            timestamp = parse_timestamp(record["timestamp"]).astimezone(timezone.utc)
+        except ValueError as exc:
+            raise HTTPException(422, "Stored event has an invalid timestamp") from exc
         start, end = timestamp - timedelta(seconds=window_seconds), timestamp + timedelta(seconds=window_seconds)
         names = {f"{settings.qdrant_collection_prefix}_{key}" for key in
                  partition_keys_for_window(window_seconds * 2 / 3600,

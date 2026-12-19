@@ -8,7 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query
 from pydantic import AfterValidator, BaseModel, Field
 
-from shared.events import redis_fields_to_event
+from shared.events import event_uuid, redis_fields_to_event
 from shared.streams import replay_dlq
 
 def validate_stream_id(value):
@@ -76,7 +76,7 @@ def create_queue_router(state, settings):
             fields = entries[0][1]
             try:
                 event = redis_fields_to_event(fields)
-                UUID(event["id"][:32])
+                event_uuid(event["id"])
                 if not event["message"] or not isinstance(event["raw"], dict):
                     raise ValueError("event must have a message and an object raw payload")
             except (KeyError, ValueError, TypeError, OverflowError, OSError) as exc:

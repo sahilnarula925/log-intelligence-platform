@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator
 
 import aiohttp
 
-from shared.events import LogEvent, parse_timestamp
+from shared.events import LogEvent, parse_timestamp, validate_log_event
 from ingester.sources.base import LogSource
 
 logger = logging.getLogger(__name__)
@@ -22,8 +22,8 @@ def derive_severity(event: dict[str, Any]) -> str:
         return "INFO"
     if event.get("type") == "new":
         return "WARN"
-    old_len = event.get("length", {}).get("old") or 0
-    new_len = event.get("length", {}).get("new") or 0
+    old_len = (event.get("length") or {}).get("old") or 0
+    new_len = (event.get("length") or {}).get("new") or 0
     if abs(new_len - old_len) > 5000:
         return "ERROR"
     return "INFO"
@@ -34,17 +34,25 @@ def normalize_wikimedia_event(raw: dict[str, Any]) -> LogEvent:
     ts = raw.get("timestamp", datetime.now(timezone.utc))
     user = str(raw.get("user", "anonymous"))
     length = raw.get("length") or {}
+    if not isinstance(length, dict):
+        raise ValueError("length must be an object")
     old_len = length.get("old") or 0
     new_len = length.get("new") or 0
-    delta = abs(int(new_len) - int(old_len))
+    delta = int(new_len) - int(old_len)
 
-    event_id = hashlib.sha256(f"wikimedia:{title}{ts}".encode()).hexdigest()
     timestamp = parse_timestamp(ts)
     service = str(raw.get("server_name", raw.get("wiki", "unknown.wikimedia.org")))
+    meta = raw.get("meta") or {}
+    if not isinstance(meta, dict):
+        raise ValueError("meta must be an object")
+    upstream_id = meta.get("id", raw.get("id"))
+    identity = (json.dumps(["wikimedia", service, upstream_id]) if upstream_id is not None
+                else json.dumps(["wikimedia", service, raw], sort_keys=True, allow_nan=False))
+    event_id = hashlib.sha256(identity.encode()).hexdigest()
     severity = derive_severity(raw)
-    message = f"{user} edited {title}: +{delta} bytes"
+    message = f"{user} edited {title}: {delta:+d} bytes"
 
-    return LogEvent(
+    return validate_log_event(LogEvent(
         id=event_id,
         timestamp=timestamp,
         service=service,
@@ -52,7 +60,7 @@ def normalize_wikimedia_event(raw: dict[str, Any]) -> LogEvent:
         message=message,
         source="wikimedia",
         raw=raw,
-    )
+    ))
 
 
 class WikimediaSource(LogSource):
@@ -86,8 +94,11 @@ class WikimediaSource(LogSource):
                                     continue
                                 try:
                                     data = json.loads(payload)
+                                    if not isinstance(data, dict):
+                                        raise ValueError("event must be a JSON object")
                                     yield normalize_wikimedia_event(data)
-                                except json.JSONDecodeError:
+                                except (ValueError, TypeError, OverflowError, OSError):
+                                    logger.warning("[wikimedia] skipped invalid event")
                                     continue
             except asyncio.CancelledError:
                 raise

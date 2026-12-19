@@ -7,14 +7,14 @@ import time
 from contextlib import asynccontextmanager
 from functools import partial
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import redis.asyncio as aioredis
 from fastembed import SparseTextEmbedding
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, ConfigDict
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     stream_max_len: int = Field(default=10_000, ge=2)
     consumer_group: str = "processors"
     metrics_prefix: str = "stats"
+    search_partition_concurrency: int = Field(default=8, ge=1, le=64)
 
 
 settings = Settings()
@@ -70,11 +71,27 @@ settings = Settings()
 
 
 class SearchRequest(BaseModel):
-    query: str
-    time_window_hours: float = 2
-    severity: list[str] = Field(default_factory=lambda: ["INFO", "WARN", "ERROR"])
-    sources: list[str] | None = None
-    limit: int = 20
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=1, max_length=4096)
+    time_window_hours: float = Field(default=2, gt=0, le=168, allow_inf_nan=False)
+    severity: list[Literal["DEBUG", "INFO", "WARN", "ERROR"]] = Field(
+        default_factory=lambda: ["DEBUG", "INFO", "WARN", "ERROR"], min_length=1, max_length=4)
+    sources: list[Annotated[str, Field(min_length=1, max_length=64)]] | None = Field(default=None, min_length=1, max_length=32)
+    limit: int = Field(default=20, ge=1, le=100)
+
+    @field_validator("query")
+    @classmethod
+    def nonblank_query(cls, value):
+        if not value.strip():
+            raise ValueError("query must not be blank")
+        return value.strip()
+
+    @field_validator("sources")
+    @classmethod
+    def nonblank_sources(cls, values):
+        if values is not None and any(not value.strip() for value in values):
+            raise ValueError("source names must not be blank")
+        return values
 
 
 class SearchResult(BaseModel):
@@ -253,9 +270,15 @@ async def search_partitions(
             hit.payload = {**(hit.payload or {}), "_collection": name}
         return hits
 
+    semaphore = asyncio.Semaphore(settings.search_partition_concurrency)
+
+    async def bounded(search_function, name):
+        async with semaphore:
+            return await search_function(name)
+
     dense_batches, sparse_batches = await asyncio.gather(
-        asyncio.gather(*(dense_search(name) for name in collections)),
-        asyncio.gather(*(sparse_search(name) for name in collections)),
+        asyncio.gather(*(bounded(dense_search, name) for name in collections)),
+        asyncio.gather(*(bounded(sparse_search, name) for name in collections)),
     )
     dense_hits = merge_partition_hits(dense_batches, limit)
     sparse_hits = merge_partition_hits(sparse_batches, limit)

@@ -27,7 +27,7 @@ from qdrant_client.models import (
 )
 from sentence_transformers import SentenceTransformer
 
-from shared.events import redis_fields_to_event
+from shared.events import event_uuid, redis_fields_to_event
 from shared.embeddings import dense_cache_key
 from shared.partitions import collection_name
 from shared.templates import extract_template
@@ -48,7 +48,7 @@ def template_hash(template: str) -> str:
 
 
 def event_id_to_uuid(event_id: str) -> str:
-    return str(uuid.UUID(event_id[:32]))
+    return event_uuid(event_id)
 
 
 class Settings(BaseSettings):

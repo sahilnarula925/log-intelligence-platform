@@ -18,7 +18,7 @@ class EventDetailsTests(unittest.IsolatedAsyncioTestCase):
         self.qdrant = AsyncQdrantClient(location=":memory:")
         state.qdrant = self.qdrant
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
-        self.timestamp = datetime(2026, 12, 8, 12, 0, 1, tzinfo=timezone.utc)
+        self.timestamp = datetime.now(timezone.utc).replace(minute=0, second=1, microsecond=0)
         self.collection = collection_name(settings.qdrant_collection_prefix, self.timestamp)
         self.records = {}
 
@@ -110,7 +110,7 @@ class EventDetailsTests(unittest.IsolatedAsyncioTestCase):
              patch("api.main.embed_query_sparse", return_value=SparseVector(indices=[1], values=[1.0])), \
              patch("api.main.collections_for_window", new=AsyncMock(return_value=[self.collection])), \
              patch.object(self.qdrant, "search", side_effect=search_channel):
-            response = await self.client.post("/search", json={"query": "event", "time_window_hours": 100000})
+            response = await self.client.post("/search", json={"query": "event", "time_window_hours": 168})
         self.assertEqual(response.status_code, 200, response.text)
         found = response.json()["results"][0]
         self.assertEqual((found["id"], found["collection"]), (anchor, self.collection))

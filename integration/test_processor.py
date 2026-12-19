@@ -71,9 +71,10 @@ class ProcessorEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         message = "[ERROR] checkout: payment timeout"
         key = dense_cache_key(message, self.processor.settings.embedding_model)
         self.cache[key] = json.dumps([0.5] * 384)
-        await self.processor.process_batch(self.batch([message]))
+        completed = await self.processor.process_batch(self.batch([message]))
         self.processor.embed_dense_batch.assert_not_called()
-        self.assertEqual(self.processor.dedup_hits, 1)
+        self.assertTrue(completed["0"]["cache_hit"])
+        self.assertEqual(self.processor.dedup_hits, 0)  # counted only after acknowledgment
         self.assertEqual(self.processor.qdrant.upsert.call_args.kwargs["points"][0].vector["dense"], [0.5] * 384)
 
     async def test_old_template_cache_is_ignored(self):

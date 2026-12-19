@@ -32,6 +32,7 @@ from shared.embeddings import dense_cache_key
 from shared.partitions import collection_name
 from shared.templates import extract_template
 from shared.streams import move_pending
+from shared.metrics import acknowledge_processed
 
 logging.basicConfig(
     level=logging.INFO,
@@ -69,6 +70,7 @@ class Settings(BaseSettings):
     vector_cache_key: str = "cache:vectors"
     embedding_model: str = "all-MiniLM-L6-v2"
     sparse_model: str = "Qdrant/bm42-all-minilm-l6-v2-attentions"
+    metrics_prefix: str = "stats"
 
 
 class Processor:
@@ -197,7 +199,7 @@ class Processor:
                     msg_id, self.settings.consumer_name, dlq_fields,
                 )
                 if moved:
-                    await self.redis.hincrby("stats:dlq_total", "count", 1)
+                    await self.redis.hincrby(f"{self.settings.metrics_prefix}:dlq_total", "count", 1)
                     logger.warning(
                         "Moved message to DLQ after %d attempts (id=%s)",
                         retry_count,
@@ -214,9 +216,9 @@ class Processor:
                     msg_id, self.settings.consumer_name, retry_fields,
                 )
                 if moved:
-                    await self.redis.hincrby("stats:retry_total", "count", 1)
+                    await self.redis.hincrby(f"{self.settings.metrics_prefix}:retry_total", "count", 1)
 
-    async def process_batch(self, messages: list[tuple[str, dict[str, str]]]) -> None:
+    async def process_batch(self, messages: list[tuple[str, dict[str, str]]]) -> dict:
         assert self.redis is not None and self.qdrant is not None
 
         events = [redis_fields_to_event(fields) for _, fields in messages]
@@ -234,13 +236,13 @@ class Processor:
         ]
         needs_embed: list[tuple[int, str, str]] = []
         dense_vectors: list[list[float] | None] = [None] * len(events)
+        cache_hits: set[int] = set()
 
         for i, (event, cache_key) in enumerate(zip(events, cache_keys)):
             cached = await self.get_cached_vector(cache_key)
             if cached is not None:
                 dense_vectors[i] = cached
-                self.dedup_hits += 1
-                await self.redis.hincrby("stats:dedup_hits", "count", 1)
+                cache_hits.add(i)
             else:
                 needs_embed.append((i, event["message"], cache_key))
 
@@ -259,8 +261,8 @@ class Processor:
             )
             embed_ms = (time.perf_counter() - t0) * 1000
             await self.redis.hset(
-                "stats:embed_latency",
-                str(int(time.time())),
+                f"{self.settings.metrics_prefix}:embed_latency",
+                f"{int(time.time())}:{uuid.uuid4().hex}",
                 f"{embed_ms:.2f}",
             )
 
@@ -305,11 +307,11 @@ class Processor:
             points_by_collection.setdefault(coll, []).append(point)
 
         for coll, points in points_by_collection.items():
-            await self.qdrant.upsert(collection_name=coll, points=points)
+            await self.qdrant.upsert(collection_name=coll, points=points, wait=True)
 
-        self.total_processed += len(messages)
-        await self.redis.set("stats:total_processed", self.total_processed)
-        await self.redis.set("stats:dedup_hits_total", self.dedup_hits)
+        return {mid: {"cache_hit": i in cache_hits,
+                       "run_id": event["raw"].get("_benchmark_run")}
+                for i, ((mid, _), event) in enumerate(zip(messages, events))}
 
     async def read_batch(
         self,
@@ -361,9 +363,15 @@ class Processor:
     ) -> None:
         assert self.redis is not None
         try:
-            await self.process_batch(messages)
+            completed = await self.process_batch(messages)
             for msg_id, _ in messages:
-                await self.redis.xack(stream_key, group, msg_id)
+                info = completed.get(msg_id, {}) if isinstance(completed, dict) else {}
+                acked = await acknowledge_processed(self.redis, stream_key, group,
+                    self.settings.consumer_name, msg_id, info.get("cache_hit", False),
+                    info.get("run_id"), self.settings.metrics_prefix)
+                if acked:
+                    self.total_processed += 1
+                    self.dedup_hits += int(info.get("cache_hit", False))
         except Exception as exc:
             logger.exception(
                 "Batch processing failed (%d messages), enqueueing retry",

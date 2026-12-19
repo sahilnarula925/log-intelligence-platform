@@ -32,6 +32,7 @@ from shared.partitions import collection_names_for_window
 from shared.ranking import merge_partition_hits, reciprocal_rank_fusion
 from api.event_routes import create_event_router
 from api.queue_routes import create_queue_router
+from shared.metrics import stream_backlog
 
 # ---------------------------------------------------------------------------
 # Config
@@ -56,6 +57,8 @@ class Settings(BaseSettings):
     retry_consumer_group: str = "processors-retry"
     dlq_replay_key: str = "logs:dlq:replayed"
     stream_max_len: int = Field(default=10_000, ge=2)
+    consumer_group: str = "processors"
+    metrics_prefix: str = "stats"
 
 
 settings = Settings()
@@ -266,16 +269,18 @@ async def search_partitions(
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
-    stream_depth = await state.redis.xlen("logs:raw")
-    total_processed = int(await state.redis.get("stats:total_processed") or 0)
-    dedup_hits = int(await state.redis.get("stats:dedup_hits_total") or 0)
+    stream_depth = await state.redis.xlen(settings.redis_stream_key)
+    total_processed = int(await state.redis.get(f"{settings.metrics_prefix}:total_processed") or 0)
+    dedup_hits = int(await state.redis.get(f"{settings.metrics_prefix}:dedup_hits_total") or 0)
     dedup_ratio = dedup_hits / total_processed if total_processed else 0.0
 
     index_size = await total_index_size()
 
     # Ingestion rate from last minute bucket.
-    minute_key = str(int(time.time()) // 60)
-    last_minute = int(await state.redis.hget("stats:ingestion", minute_key) or 0)
+    minute_key = str(int(time.time()) // 60 - 1)
+    last_minute = int(await state.redis.hget(f"{settings.metrics_prefix}:ingestion", minute_key) or 0)
+    raw_queue = await stream_backlog(state.redis, settings.redis_stream_key, settings.consumer_group)
+    retry_queue = await stream_backlog(state.redis, settings.retry_stream_key, settings.retry_consumer_group)
 
     return {
         "status": "ok",
@@ -284,6 +289,8 @@ async def health() -> dict[str, Any]:
         "index_size": index_size,
         "redis_stream_depth": stream_depth,
         "total_processed": total_processed,
+        "raw_queue": raw_queue,
+        "retry_queue": retry_queue,
     }
 
 
@@ -337,10 +344,10 @@ async def search(req: SearchRequest) -> SearchResponse:
 async def stats() -> dict[str, Any]:
     """Return time-series of events/sec for the last 60 minutes."""
     now_minute = int(time.time()) // 60
-    minutes = list(range(now_minute - 59, now_minute + 1))
+    minutes = list(range(now_minute - 60, now_minute))
 
     raw = await state.redis.hmget(
-        "stats:ingestion", *[str(m) for m in minutes]
+        f"{settings.metrics_prefix}:ingestion", *[str(m) for m in minutes]
     )
     series = []
     for minute, count in zip(minutes, raw):
@@ -355,13 +362,13 @@ async def stats() -> dict[str, Any]:
             }
         )
 
-    total_processed = int(await state.redis.get("stats:total_processed") or 0)
-    dedup_hits = int(await state.redis.get("stats:dedup_hits_total") or 0)
+    total_processed = int(await state.redis.get(f"{settings.metrics_prefix}:total_processed") or 0)
+    dedup_hits = int(await state.redis.get(f"{settings.metrics_prefix}:dedup_hits_total") or 0)
     dedup_ratio = dedup_hits / total_processed if total_processed else 0.0
 
     return {
         "series": series,
         "events_indexed": await total_index_size(),
         "dedup_ratio": round(dedup_ratio, 4),
-        "by_source": await state.redis.hgetall("stats:ingestion_by_source"),
+        "by_source": await state.redis.hgetall(f"{settings.metrics_prefix}:ingestion_by_source"),
     }

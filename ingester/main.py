@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     webhook_port: int = 8081
     webhook_max_inflight: int = Field(default=100, gt=0)
     webhook_write_timeout_sec: float = Field(default=10.0, gt=0)
+    metrics_prefix: str = "stats"
     user_agent: str = (
         "LogIntelligencePlatform/1.0 (portfolio project; aiohttp) Python/3.11"
     )
@@ -73,8 +74,8 @@ class Ingester:
 
         minute_key = int(time.time()) // 60
         try:
-            await self.redis.hincrby("stats:ingestion", str(minute_key), 1)
-            await self.redis.hincrby("stats:ingestion_by_source", event.source, 1)
+            await self.redis.hincrby(f"{self.settings.metrics_prefix}:ingestion", str(minute_key), 1)
+            await self.redis.hincrby(f"{self.settings.metrics_prefix}:ingestion_by_source", event.source, 1)
         except Exception:
             # A metrics failure must not turn a successful append into a retry.
             logger.exception("Failed to record ingestion metrics")

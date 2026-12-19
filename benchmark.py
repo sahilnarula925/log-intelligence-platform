@@ -125,7 +125,7 @@ async def run_benchmark(args):
                     'severity': ['DEBUG', 'INFO', 'WARN', 'ERROR'], 'limit': 20})
                 response.raise_for_status()
                 latencies.append((time.perf_counter() - query_start) * 1000)
-        run_metrics = await redis.hgetall(f'stats:benchmark:{run_id}')
+        run_metrics = await redis.hgetall(f'{args.metrics_prefix}:benchmark:{run_id}')
         return {'run_id': run_id, 'submitted': len(events), 'verified_indexed': len(events),
             'admission_events_per_sec': round(len(events) / max(admitted_seconds, 1e-9), 2),
             'end_to_end_events_per_sec': round(len(events) / max(completion_seconds, 1e-9), 2),
@@ -150,7 +150,8 @@ def arguments():
         ('qdrant-url', 'QDRANT_URL', 'http://localhost:6333'),
         ('api-url', 'API_URL', 'http://localhost:8000'),
         ('stream', 'REDIS_STREAM_KEY', 'logs:raw'),
-        ('prefix', 'QDRANT_COLLECTION_PREFIX', 'logs')]:
+        ('prefix', 'QDRANT_COLLECTION_PREFIX', 'logs'),
+        ('metrics-prefix', 'METRICS_PREFIX', 'stats')]:
         parser.add_argument('--' + option, default=os.getenv(variable, default))
     parser.add_argument('--granularity', choices=['hour', 'day'], default=os.getenv('PARTITION_GRANULARITY', 'hour'))
     parser.add_argument('--count', type=int, default=int(os.getenv('BENCHMARK_SOURCE_COUNT', '500')))

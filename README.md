@@ -134,6 +134,14 @@ Use `--count 500 --rate 200 --queries 20 --timeout 120` to choose a workload.
 keep diagnostic data, and the default keeps successful run data as well. Cache
 hits are reported only when scoped run counters are available.
 
+Completion counters are durable Redis increments committed with each owned
+stream acknowledgment. Restarts and multiple workers do not overwrite totals;
+repeating an acknowledgment does not count it twice. They count successful
+deliveries (including explicit replays), not distinct Qdrant point IDs. Benchmark
+run counters expire after 24 hours. Health distinguishes retained stream history
+from pending/undelivered backlog and reports ingestion rate for the last complete
+minute. `METRICS_PREFIX` must match across services and the benchmark.
+
 ## Regression Checks
 
 Python retrieval tests run without services or model downloads:

@@ -122,7 +122,17 @@ pip install -r requirements-benchmark.txt
 python benchmark.py
 ```
 
-The benchmark currently assumes a single `logs` collection and needs updating for time-partitioned indexing and isolated run counters. Its output should not yet be used to establish end-to-end throughput, cache hit ratios, or latency targets.
+The benchmark works with hourly/day partitions and falls back to synthetic logs
+when the stream is empty. Each run receives unique point IDs and current UTC
+timestamps. Completion requires finding every generated ID in Qdrant; a timeout
+fails the command. No live counters are reset. JSON output distinguishes stream
+admission rate, verified end-to-end indexing rate, and HTTP search percentiles.
+Search latency measures the configured shared index, not an isolated database.
+
+Use `--count 500 --rate 200 --queries 20 --timeout 120` to choose a workload.
+`--cleanup` removes only the run's verified points after measuring. Failed runs
+keep diagnostic data, and the default keeps successful run data as well. Cache
+hits are reported only when scoped run counters are available.
 
 ## Regression Checks
 

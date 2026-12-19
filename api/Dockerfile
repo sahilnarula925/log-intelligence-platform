@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ \
 
 COPY shared ./shared
 COPY api ./api
+COPY benchmark.py ./benchmark.py
 
 ENV PYTHONPATH=/app
 EXPOSE 8000

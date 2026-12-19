@@ -1,181 +1,171 @@
 #!/usr/bin/env python3
-"""Benchmark the log intelligence pipeline.
-
-Replays stored Redis stream events at 40x speed (~2K events/sec) and
-measures ingestion throughput, deduplication ratio, embedding latency,
-search latency percentiles, and Qdrant index size.
-
-Usage:
-    python benchmark.py            # uses defaults from .env.example
-    REDIS_URL=redis://localhost:6379/0 python benchmark.py
-"""
-
+"""Verify isolated replay completion and HTTP latency without resetting live data."""
 from __future__ import annotations
-
+import argparse
 import asyncio
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import math
 import os
-import random
-import statistics
 import time
-from typing import Any
-
+import uuid
 import httpx
 import redis.asyncio as aioredis
 from qdrant_client import AsyncQdrantClient
-
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
-API_URL = os.getenv("API_URL", "http://localhost:8000")
-STREAM_KEY = os.getenv("REDIS_STREAM_KEY", "logs:raw")
-REPLAY_SPEED = float(os.getenv("REPLAY_SPEED", "40"))
-SOURCE_COUNT = int(os.getenv("BENCHMARK_SOURCE_COUNT", "5000"))
+from qdrant_client.models import PointIdsList
+from shared.events import parse_timestamp
+from shared.partitions import collection_name
+from shared.streams import StreamFull, append_bounded
 
 
-async def collect_source_events(r: aioredis.Redis, count: int) -> list[dict[str, str]]:
-    """Read up to `count` events from the live stream for replay."""
-    entries = await r.xrevrange(STREAM_KEY, count=count)
-    entries.reverse()  # oldest first
-    return [fields for _, fields in entries]
-
-
-async def replay_events(
-    r: aioredis.Redis, events: list[dict[str, str]], speed: float
-) -> tuple[int, float]:
-    """Re-inject events at `speed` times the nominal ~50 evt/s Wikimedia rate."""
-    nominal_rate = 50.0
-    target_rate = nominal_rate * speed
-    interval = 1.0 / target_rate
-
-    # Reset minute-level counters so replay metrics are clean.
-    await r.delete("stats:ingestion")
-    start = time.perf_counter()
-    for fields in events:
-        await r.xadd(STREAM_KEY, fields)
-        await asyncio.sleep(interval)
-    elapsed = time.perf_counter() - start
-    return len(events), elapsed
-
-
-async def wait_for_processing(
-    r: aioredis.Redis, qdrant: AsyncQdrantClient, target: int, timeout: float = 120
-) -> None:
-    """Block until the processor has indexed at least `target` new points."""
-    deadline = time.time() + timeout
-    collection = os.getenv("QDRANT_COLLECTION", "logs")
-    baseline = (await qdrant.get_collection(collection)).points_count or 0
-    goal = baseline + target
-
-    while time.time() < deadline:
-        current = (await qdrant.get_collection(collection)).points_count or 0
-        processed = int(await r.get("stats:total_processed") or 0)
-        if current >= goal or processed >= target:
-            return
-        await asyncio.sleep(2)
-    print(f"  Warning: timed out waiting for index (goal={goal})")
-
-
-async def measure_search_latency(client: httpx.AsyncClient, n: int = 100) -> list[float]:
-    queries = [
-        "bot edited article",
-        "vandalism reverted",
-        "new page created",
-        "large edit bytes",
-        "anonymous user edit",
-        "science article update",
-        "talk page edit",
-        "category change",
-        "wikidata edit",
-        "minor correction",
-    ]
-    latencies: list[float] = []
-    for _ in range(n):
-        q = random.choice(queries)
-        t0 = time.perf_counter()
-        resp = await client.post(
-            f"{API_URL}/search",
-            json={
-                "query": q,
-                "time_window_hours": 24,
-                "severity": ["INFO", "WARN", "ERROR"],
-                "limit": 20,
-            },
-        )
-        resp.raise_for_status()
-        latencies.append((time.perf_counter() - t0) * 1000)
-    return latencies
-
-
-def percentile(data: list[float], p: float) -> float:
+def percentile(data, p):
     if not data:
-        return 0.0
-    sorted_data = sorted(data)
-    k = (len(sorted_data) - 1) * (p / 100)
-    f = int(k)
-    c = f + 1 if f + 1 < len(sorted_data) else f
-    return sorted_data[f] + (k - f) * (sorted_data[c] - sorted_data[f])
+        raise ValueError('latency samples are required')
+    values = sorted(data)
+    index = (len(values) - 1) * p / 100
+    lower = int(index)
+    upper = min(lower + 1, len(values) - 1)
+    return values[lower] + (index - lower) * (values[upper] - values[lower])
 
 
-def print_table(rows: list[tuple[str, str, str]]) -> None:
-    col_w = [max(len(r[i]) for r in rows) for i in range(3)]
-    sep = "+" + "+".join("-" * (w + 2) for w in col_w) + "+"
-    print(sep)
-    for i, row in enumerate(rows):
-        print("| " + " | ".join(row[j].ljust(col_w[j]) for j in range(3)) + " |")
-        if i == 0:
-            print(sep)
-    print(sep)
+def prepare_events(samples, count, run_id, *, now=None):
+    """Clone content with fresh timestamps and run-specific point identities."""
+    now = now or datetime.now(timezone.utc)
+    samples = samples or [{'message': '[ERROR] checkout: payment gateway timed out',
+        'service': 'checkout', 'source': 'benchmark', 'severity': 'ERROR', 'raw': '{}'}]
+    events = []
+    for i in range(count):
+        original = samples[i % len(samples)]
+        try:
+            raw = json.loads(original.get('raw', '{}'))
+        except (ValueError, TypeError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        events.append({
+            'id': hashlib.sha256(f'benchmark:{run_id}:{i}'.encode()).hexdigest(),
+            'timestamp': (now + timedelta(microseconds=i)).isoformat(),
+            'message': original.get('message') or 'benchmark event',
+            'service': original.get('service') or 'benchmark',
+            'source': original.get('source') or 'benchmark',
+            'severity': original.get('severity', 'INFO'),
+            'raw': json.dumps({**raw, '_benchmark_run': run_id}),
+        })
+    return events
 
 
-async def main() -> None:
-    r = aioredis.from_url(REDIS_URL, decode_responses=True)
-    qdrant = AsyncQdrantClient(url=QDRANT_URL)
+def expected_points(events, prefix, granularity):
+    partitions = {}
+    for event in events:
+        name = collection_name(prefix, parse_timestamp(event['timestamp']), granularity)
+        partitions.setdefault(name, []).append(str(uuid.UUID(event['id'][:32])))
+    return partitions
 
-    print("Collecting source events from Redis stream…")
-    events = await collect_source_events(r, SOURCE_COUNT)
-    if not events:
-        print("No events in stream — start docker-compose and wait for ingestion first.")
-        await r.aclose()
+
+async def index_size(qdrant, prefix):
+    names = [c.name for c in (await qdrant.get_collections()).collections
+        if c.name == prefix or c.name.startswith(prefix + '_')]
+    total = 0
+    for name in names:
+        total += (await qdrant.get_collection(name)).points_count or 0
+    return total
+
+
+async def wait_for_processing(qdrant, expected, deadline):
+    """Verify every generated UUID in its partition, without global counters."""
+    remaining = {name: set(ids) for name, ids in expected.items()}
+    while any(remaining.values()):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'{sum(map(len, remaining.values()))} benchmark events not indexed before deadline')
+        existing = {c.name for c in (await qdrant.get_collections()).collections}
+        for name, ids in remaining.items():
+            if not ids or name not in existing:
+                continue
+            snapshot = list(ids)
+            for offset in range(0, len(snapshot), 128):
+                found = await qdrant.retrieve(collection_name=name, ids=snapshot[offset:offset + 128],
+                    with_payload=False, with_vectors=False)
+                ids.difference_update(str(point.id) for point in found)
+        if any(remaining.values()):
+            await asyncio.sleep(0.1)
+
+
+async def run_benchmark(args):
+    redis = aioredis.from_url(args.redis_url, decode_responses=True)
+    qdrant = AsyncQdrantClient(url=args.qdrant_url)
+    expected, completed, run_id = {}, False, uuid.uuid4().hex
+    try:
+        samples = [fields for _, fields in await redis.xrevrange(args.stream, count=min(args.count, 500))]
+        events = prepare_events(samples, args.count, run_id)
+        expected = expected_points(events, args.prefix, args.granularity)
+        before = await index_size(qdrant, args.prefix)
+        start = time.monotonic()
+        deadline = start + args.timeout
+        for i, fields in enumerate(events):
+            await asyncio.sleep(max(0, start + i / args.rate - time.monotonic()))
+            while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('benchmark admission exceeded deadline')
+                try:
+                    await append_bounded(redis, args.stream, fields, args.capacity)
+                    break
+                except StreamFull:
+                    await asyncio.sleep(0.02)
+        admitted_seconds = time.monotonic() - start
+        await wait_for_processing(qdrant, expected, deadline)
+        completion_seconds = time.monotonic() - start
+        completed = True
+        latencies = []
+        async with httpx.AsyncClient(timeout=30) as client:
+            for i in range(args.queries):
+                query_start = time.perf_counter()
+                response = await client.post(args.api_url.rstrip('/') + '/search', json={
+                    'query': events[i % len(events)]['message'], 'time_window_hours': 2,
+                    'severity': ['DEBUG', 'INFO', 'WARN', 'ERROR'], 'limit': 20})
+                response.raise_for_status()
+                latencies.append((time.perf_counter() - query_start) * 1000)
+        run_metrics = await redis.hgetall(f'stats:benchmark:{run_id}')
+        return {'run_id': run_id, 'submitted': len(events), 'verified_indexed': len(events),
+            'admission_events_per_sec': round(len(events) / max(admitted_seconds, 1e-9), 2),
+            'end_to_end_events_per_sec': round(len(events) / max(completion_seconds, 1e-9), 2),
+            'completion_seconds': round(completion_seconds, 3),
+            'index_size_before': before, 'index_size_after': await index_size(qdrant, args.prefix),
+            'partitions': list(expected), 'queries': len(latencies),
+            'search_ms': {f'p{p}': round(percentile(latencies, p), 2) for p in (50, 95, 99)},
+            'cache_hits': int(run_metrics['cache_hits']) if 'cache_hits' in run_metrics else None,
+            'note': 'Search covers the shared index; replay completion verifies only this run\'s UUIDs.'}
+    finally:
+        if args.cleanup and completed:
+            for name, ids in expected.items():
+                await qdrant.delete(collection_name=name, points_selector=PointIdsList(points=ids), wait=True)
+        await redis.aclose()
         await qdrant.close()
-        return
-
-    print(f"Replaying {len(events)} events at {REPLAY_SPEED}x speed…")
-    replayed, replay_elapsed = await replay_events(r, events, REPLAY_SPEED)
-    throughput = replayed / replay_elapsed if replay_elapsed else 0
-
-    print("Waiting for processor to catch up…")
-    await wait_for_processing(r, qdrant, replayed)
-
-    total_processed = int(await r.get("stats:total_processed") or 0)
-    dedup_hits = int(await r.get("stats:dedup_hits_total") or 0)
-    dedup_ratio = dedup_hits / total_processed * 100 if total_processed else 0
-
-    embed_samples = await r.hgetall("stats:embed_latency")
-    embed_latencies = [float(v) for v in embed_samples.values()] if embed_samples else [0]
-
-    collection = os.getenv("QDRANT_COLLECTION", "logs")
-    index_size = (await qdrant.get_collection(collection)).points_count or 0
-
-    print("Running 100 search queries…")
-    async with httpx.AsyncClient(timeout=30) as client:
-        search_latencies = await measure_search_latency(client)
-
-    rows: list[tuple[str, str, str]] = [
-        ("Metric", "Value", "Target"),
-        ("Ingestion throughput", f"{throughput:.0f} evt/s", ">2,000 evt/s"),
-        ("Deduplication ratio", f"{dedup_ratio:.1f}%", ">35%"),
-        ("Embedding latency (avg)", f"{statistics.mean(embed_latencies):.1f} ms/batch", "—"),
-        ("Search p50", f"{percentile(search_latencies, 50):.1f} ms", "—"),
-        ("Search p95", f"{percentile(search_latencies, 95):.1f} ms", "<100 ms"),
-        ("Search p99", f"{percentile(search_latencies, 99):.1f} ms", "—"),
-        ("Index size", f"{index_size:,} vectors", "—"),
-    ]
-
-    print("\n=== Benchmark Results ===\n")
-    print_table(rows)
-
-    await r.aclose()
-    await qdrant.close()
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option, variable, default in [
+        ('redis-url', 'REDIS_URL', 'redis://localhost:6379/0'),
+        ('qdrant-url', 'QDRANT_URL', 'http://localhost:6333'),
+        ('api-url', 'API_URL', 'http://localhost:8000'),
+        ('stream', 'REDIS_STREAM_KEY', 'logs:raw'),
+        ('prefix', 'QDRANT_COLLECTION_PREFIX', 'logs')]:
+        parser.add_argument('--' + option, default=os.getenv(variable, default))
+    parser.add_argument('--granularity', choices=['hour', 'day'], default=os.getenv('PARTITION_GRANULARITY', 'hour'))
+    parser.add_argument('--count', type=int, default=int(os.getenv('BENCHMARK_SOURCE_COUNT', '500')))
+    parser.add_argument('--rate', type=float, default=200)
+    parser.add_argument('--timeout', type=float, default=120)
+    parser.add_argument('--queries', type=int, default=20)
+    parser.add_argument('--capacity', type=int, default=int(os.getenv('STREAM_MAX_LEN', '10000')))
+    parser.add_argument('--cleanup', action='store_true', help='delete only this run\'s verified points after measuring')
+    args = parser.parse_args()
+    if not 1 <= args.count <= 10000 or not 1 <= args.queries <= 1000 or args.capacity < 2:
+        parser.error('count must be 1–10000, queries 1–1000, and capacity at least 2')
+    if any(not math.isfinite(x) or x <= 0 for x in (args.rate, args.timeout)):
+        parser.error('rate and timeout must be positive finite numbers')
+    return args
+
+
+if __name__ == '__main__':
+    print(json.dumps(asyncio.run(run_benchmark(arguments())), indent=2))

@@ -33,6 +33,8 @@ from shared.partitions import collection_name
 from shared.templates import extract_template
 from shared.streams import move_pending
 from shared.metrics import acknowledge_processed
+from shared.retention import Retainer
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 logging.basicConfig(
     level=logging.INFO,
@@ -71,6 +73,15 @@ class Settings(BaseSettings):
     embedding_model: str = "all-MiniLM-L6-v2"
     sparse_model: str = "Qdrant/bm42-all-minilm-l6-v2-attentions"
     metrics_prefix: str = "stats"
+    dlq_replay_key: str = "logs:dlq:replayed"
+    retention_enabled: bool = True
+    retention_interval_seconds: int = Field(default=300, ge=10)
+    log_retention_hours: int = Field(default=720, ge=1)
+    raw_history_hours: int = Field(default=24, ge=1)
+    retry_history_hours: int = Field(default=168, ge=1)
+    dlq_history_hours: int = Field(default=720, ge=1)
+    stats_retention_hours: int = Field(default=2, ge=1)
+    vector_cache_ttl_seconds: int = Field(default=86400, ge=60)
 
 
 class Processor:
@@ -148,16 +159,15 @@ class Processor:
 
     async def get_cached_vector(self, cache_key: str) -> list[float] | None:
         assert self.redis is not None
-        cached = await self.redis.hget(self.settings.vector_cache_key, cache_key)
+        cached = await self.redis.get(f"{self.settings.vector_cache_key}:v2:{cache_key}")
         if cached:
             return json.loads(cached)
         return None
 
     async def cache_vector(self, cache_key: str, vector: list[float]) -> None:
         assert self.redis is not None
-        await self.redis.hset(
-            self.settings.vector_cache_key, cache_key, json.dumps(vector)
-        )
+        await self.redis.set(f"{self.settings.vector_cache_key}:v2:{cache_key}",
+                             json.dumps(vector), ex=self.settings.vector_cache_ttl_seconds)
 
     def embed_dense_batch(self, texts: list[str]) -> list[list[float]]:
         assert self.dense_model is not None
@@ -307,7 +317,14 @@ class Processor:
             points_by_collection.setdefault(coll, []).append(point)
 
         for coll, points in points_by_collection.items():
-            await self.qdrant.upsert(collection_name=coll, points=points, wait=True)
+            try:
+                await self.qdrant.upsert(collection_name=coll, points=points, wait=True)
+            except UnexpectedResponse as exc:
+                if exc.status_code != 404:
+                    raise
+                self._known_collections.discard(coll)
+                await self.ensure_collection(coll)
+                await self.qdrant.upsert(collection_name=coll, points=points, wait=True)
 
         return {mid: {"cache_hit": i in cache_hits,
                        "run_id": event["raw"].get("_benchmark_run")}
@@ -391,10 +408,30 @@ class Processor:
             if batch:
                 await self.handle_batch(stream, group, batch)
 
+    async def maintenance_loop(self) -> None:
+        retainer = Retainer(self.redis, self.qdrant, self.settings)
+        while True:
+            try:
+                result = await retainer.sweep()
+                self._known_collections.difference_update(result.get("partitions", []))
+                logger.info("Retention sweep: %s", result)
+            except Exception:
+                logger.exception("Retention sweep failed; will retry")
+            await asyncio.sleep(self.settings.retention_interval_seconds)
+
     async def run(self) -> None:
         await self.connect()
         logger.info("Processor started, waiting for events...")
 
+        maintenance = asyncio.create_task(self.maintenance_loop()) if self.settings.retention_enabled else None
+        try:
+            await self.consume_forever()
+        finally:
+            if maintenance:
+                maintenance.cancel()
+                await asyncio.gather(maintenance, return_exceptions=True)
+
+    async def consume_forever(self) -> None:
         while True:
             try:
                 await self.consume_once()

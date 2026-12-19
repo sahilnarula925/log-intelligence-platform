@@ -142,6 +142,20 @@ run counters expire after 24 hours. Health distinguishes retained stream history
 from pending/undelivered backlog and reports ingestion rate for the last complete
 minute. `METRICS_PREFIX` must match across services and the benchmark.
 
+Retention runs every five minutes under a Redis lease. Defaults keep log
+partitions and dead letters for 30 days, acknowledged raw history for 24 hours,
+completed retry history for seven days, embedding vectors for 24 hours, and
+minute/embedding timing samples for two hours. Pending and unread stream entries
+are never removed by history cleanup. Replay markers are deleted atomically with
+their expired dead-letter entries and are otherwise retained.
+
+Review these settings before starting with existing data. Use
+`python -m processor.maintenance --dry-run` in the processor image to preview
+expired partitions without deleting anything. `RETENTION_ENABLED=false` disables
+automatic sweeps; vector keys still have individual TTLs. Only strictly named,
+wholly expired time partitions are dropped, and the legacy collection is cleaned
+by its timestamp filter. Existing unbounded cache hashes receive a migration TTL.
+
 ## Regression Checks
 
 Python retrieval tests run without services or model downloads:

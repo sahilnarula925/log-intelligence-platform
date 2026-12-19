@@ -23,15 +23,14 @@ class ProcessorEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.processor.qdrant = AsyncMock()
         self.processor.ensure_collection = AsyncMock()
 
-        async def hget(name, key):
+        async def get(key):
             return self.cache.get(key)
 
-        async def hset(name, key, value):
-            if name == self.processor.settings.vector_cache_key:
-                self.cache[key] = value
+        async def set_value(key, value, **kwargs):
+            self.cache[key] = value
 
-        self.processor.redis.hget.side_effect = hget
-        self.processor.redis.hset.side_effect = hset
+        self.processor.redis.get.side_effect = get
+        self.processor.redis.set.side_effect = set_value
         # Distinct deterministic vectors make unintended sharing observable.
         self.processor.embed_dense_batch = Mock(side_effect=lambda texts: [
             [float(int(hashlib.sha256(text.encode()).hexdigest()[:8], 16))] * 384
@@ -70,7 +69,7 @@ class ProcessorEmbeddingTests(unittest.IsolatedAsyncioTestCase):
     async def test_warm_content_cache_skips_encoding(self):
         message = "[ERROR] checkout: payment timeout"
         key = dense_cache_key(message, self.processor.settings.embedding_model)
-        self.cache[key] = json.dumps([0.5] * 384)
+        self.cache[f"{self.processor.settings.vector_cache_key}:v2:{key}"] = json.dumps([0.5] * 384)
         completed = await self.processor.process_batch(self.batch([message]))
         self.processor.embed_dense_batch.assert_not_called()
         self.assertTrue(completed["0"]["cache_hit"])

@@ -1,60 +1,54 @@
 name: Daily foundation rollout
 
 on:
-  push:
-    branches:
-      - scheduled/foundations-2026-12-day-*
+  workflow_dispatch:
+    inputs:
+      milestone:
+        description: Foundation milestone to publish
+        required: true
+        type: choice
+        options: ['5', '6']
 
 permissions: {}
 
 concurrency:
-  group: foundation-rollout-${{ github.ref }}
+  group: foundation-rollout-${{ inputs.milestone }}
   cancel-in-progress: false
 
 jobs:
   preflight:
-    if: github.repository == 'sahilnarula925/log-intelligence-platform' && github.event.repository.private == false && github.event.deleted == false
+    if: github.repository == 'sahilnarula925/log-intelligence-platform' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
-    outputs:
-      environment: ${{ steps.plan.outputs.environment }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - id: plan
-        name: Select the dated milestone
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^scheduled/foundations-2026-12-day-([1-6])$ ]]
-          printf 'environment=foundation-day-%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
-      - name: Verify push permissions without modifying master
+      - name: Verify release permissions
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_MASTER: ${{ vars.FOUNDATIONS_SETUP_SHA }}
+          EXPECTED_MASTER: ${{ github.sha }}
         run: bash .github/scripts/check-promotion-permission.sh
-  promote:
+  publish:
     needs: preflight
-    environment: ${{ needs.preflight.outputs.environment }}
+    environment: foundation-day-${{ inputs.milestone }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
-      actions: read
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - name: Publish the tested daily milestone
+      - name: Commit and publish the tested feature
         env:
           GH_TOKEN: ${{ github.token }}
-          PROMOTION_SHA: ${{ github.sha }}
-          EXPECTED_MASTER: ${{ vars.FOUNDATION_EXPECTED_BASE }}
-          FEATURE_SHA: ${{ vars.FOUNDATION_SHA }}
+          SOURCE_SHA: ${{ vars.FOUNDATION_SHA }}
+          SOURCE_BASE: ${{ vars.FOUNDATION_EXPECTED_BASE }}
           NOT_BEFORE_EPOCH: ${{ vars.FOUNDATION_NOT_BEFORE }}
-        run: bash .github/scripts/promote-scheduled.sh
+        run: bash .github/scripts/publish-foundation.sh

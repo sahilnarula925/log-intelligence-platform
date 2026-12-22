@@ -35,6 +35,7 @@ from shared.streams import move_pending
 from shared.metrics import acknowledge_processed
 from shared.retention import Retainer
 from qdrant_client.http.exceptions import UnexpectedResponse
+from shared.settings import ConnectionSettings
 
 logging.basicConfig(
     level=logging.INFO,
@@ -51,29 +52,14 @@ def event_id_to_uuid(event_id: str) -> str:
     return event_uuid(event_id)
 
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
-
-    redis_url: str = "redis://localhost:6379/0"
-    qdrant_url: str = "http://localhost:6333"
-    qdrant_collection_prefix: str = "logs"
-    partition_granularity: str = "hour"
-    redis_stream_key: str = "logs:raw"
-    retry_stream_key: str = "logs:retry"
-    dlq_stream_key: str = "logs:dlq"
-    consumer_group: str = "processors"
+class Settings(ConnectionSettings):
     consumer_name: str = Field(default_factory=lambda: f"processor-{uuid.uuid4().hex[:12]}")
-    retry_consumer_group: str = "processors-retry"
-    batch_size: int = Field(default=50, gt=0)
-    embed_batch_size: int = 32
-    max_retries: int = Field(default=5, ge=0)
+    batch_size: int = Field(default=50, gt=0, le=1000)
+    embed_batch_size: int = Field(default=32, ge=1, le=256)
+    max_retries: int = Field(default=5, ge=0, le=20)
     pending_idle_ms: int = Field(default=300_000, gt=0)
     dedup_set_key: str = "seen:templates"
     vector_cache_key: str = "cache:vectors"
-    embedding_model: str = "all-MiniLM-L6-v2"
-    sparse_model: str = "Qdrant/bm42-all-minilm-l6-v2-attentions"
-    metrics_prefix: str = "stats"
-    dlq_replay_key: str = "logs:dlq:replayed"
     retention_enabled: bool = True
     retention_interval_seconds: int = Field(default=300, ge=10)
     log_retention_hours: int = Field(default=720, ge=1)
@@ -99,11 +85,13 @@ class Processor:
 
     async def connect(self) -> None:
         self.redis = aioredis.from_url(
-            self.settings.redis_url, decode_responses=True
+            self.settings.redis_url, decode_responses=True,
+            socket_connect_timeout=self.settings.redis_connect_timeout_seconds,
+            socket_timeout=self.settings.redis_socket_timeout_seconds,
         )
         await self.redis.ping()
 
-        self.qdrant = AsyncQdrantClient(url=self.settings.qdrant_url)
+        self.qdrant = AsyncQdrantClient(url=self.settings.qdrant_url, timeout=self.settings.qdrant_timeout_seconds)
 
         loop = asyncio.get_event_loop()
         self.dense_model = await loop.run_in_executor(

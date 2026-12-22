@@ -213,13 +213,26 @@ docker run --rm -v "$PWD/ingester_tests:/app/ingester_tests:ro" --entrypoint pyt
 
 ## Configuration
 
-All settings live in `.env.example`. Copy to `.env` to override defaults:
+Docker Compose v2.24+ loads `.env.example` defaults followed by an optional
+`.env`. Explicit service overrides are no longer hard-coded over those values.
+Copy the example and edit `.env` to override defaults:
 
 ```bash
 cp .env.example .env
 ```
 
 Key variables: `REDIS_URL`, `QDRANT_URL`, `BATCH_SIZE`, `EMBED_BATCH_SIZE`, `RRF_K`.
+
+The shared settings model validates URL schemes, distinct stream/replay keys,
+partition granularity, field lengths, and timeouts. Error messages redact input
+values. Invalid source selections fail startup rather than silently disabling a
+source. Connection timeouts are finite and configurable.
+
+`API_PORT`, `WEBHOOK_PORT`, and `FRONTEND_PORT` change the relevant host/container
+ports; the nginx template follows `API_PORT` automatically. `REDIS_PORT` and
+`QDRANT_PORT` change host access ports while internal service ports stay fixed.
+The frontend receives only its API port, not ingestion credentials. `.env` and
+local dependency directories are excluded from Docker build contexts.
 
 ## UI
 

@@ -33,32 +33,17 @@ from shared.ranking import merge_partition_hits, reciprocal_rank_fusion
 from api.event_routes import create_event_router
 from api.queue_routes import create_queue_router
 from shared.metrics import stream_backlog
+from shared.settings import ConnectionSettings
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
-
-    redis_url: str = "redis://localhost:6379/0"
-    qdrant_url: str = "http://localhost:6333"
-    qdrant_collection_prefix: str = "logs"
-    partition_granularity: str = "hour"
-    embedding_model: str = "all-MiniLM-L6-v2"
-    sparse_model: str = "Qdrant/bm42-all-minilm-l6-v2-attentions"
-    rrf_k: int = 60
+class Settings(ConnectionSettings):
+    rrf_k: int = Field(default=60, ge=1, le=10000)
     api_host: str = "0.0.0.0"
-    api_port: int = 8000
-    redis_stream_key: str = "logs:raw"
-    retry_stream_key: str = "logs:retry"
-    dlq_stream_key: str = "logs:dlq"
-    retry_consumer_group: str = "processors-retry"
-    dlq_replay_key: str = "logs:dlq:replayed"
-    stream_max_len: int = Field(default=10_000, ge=2)
-    consumer_group: str = "processors"
-    metrics_prefix: str = "stats"
+    api_port: int = Field(default=8000, ge=1, le=65535)
     search_partition_concurrency: int = Field(default=8, ge=1, le=64)
 
 
@@ -128,8 +113,10 @@ state = AppState()  # type: ignore[assignment]
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    state.redis = aioredis.from_url(settings.redis_url, decode_responses=True)
-    state.qdrant = AsyncQdrantClient(url=settings.qdrant_url)
+    state.redis = aioredis.from_url(settings.redis_url, decode_responses=True,
+        socket_connect_timeout=settings.redis_connect_timeout_seconds,
+        socket_timeout=settings.redis_socket_timeout_seconds)
+    state.qdrant = AsyncQdrantClient(url=settings.qdrant_url, timeout=settings.qdrant_timeout_seconds)
 
     loop = asyncio.get_event_loop()
     state.dense_model = await loop.run_in_executor(

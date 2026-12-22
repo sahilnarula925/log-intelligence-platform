@@ -12,6 +12,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from shared.events import LogEvent, event_to_redis_fields
 from shared.streams import StreamFull, append_bounded
+from shared.settings import ConnectionSettings
+from pydantic import field_validator
 from ingester.sources.base import LogSource
 from ingester.sources.mastodon import MastodonSource
 from ingester.sources.webhook import WebhookSource
@@ -24,27 +26,29 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
-
-    redis_url: str = "redis://localhost:6379/0"
-    redis_stream_key: str = "logs:raw"
-    stream_max_len: int = Field(default=10_000, ge=2)
+class Settings(ConnectionSettings):
     backpressure_sleep_ms: int = Field(default=100, gt=0)
-    health_log_interval_sec: int = 30
+    health_log_interval_sec: int = Field(default=30, ge=1, le=3600)
     log_sources: str = "wikimedia,mastodon,webhook"
     wikimedia_sse_url: str = "https://stream.wikimedia.org/v2/stream/recentchange"
     mastodon_base_url: str = "https://fosstodon.org"
-    mastodon_poll_interval_sec: float = 3.0
+    mastodon_poll_interval_sec: float = Field(default=3.0, ge=0.1, le=3600, allow_inf_nan=False)
     mastodon_access_token: str | None = None
     webhook_host: str = "0.0.0.0"
-    webhook_port: int = 8081
+    webhook_port: int = Field(default=8081, ge=1, le=65535)
     webhook_max_inflight: int = Field(default=100, gt=0)
     webhook_write_timeout_sec: float = Field(default=10.0, gt=0)
-    metrics_prefix: str = "stats"
     user_agent: str = (
         "LogIntelligencePlatform/1.0 (portfolio project; aiohttp) Python/3.11"
     )
+
+    @field_validator("log_sources")
+    @classmethod
+    def known_sources(cls, value):
+        names = list(dict.fromkeys(name.strip().lower() for name in value.split(",") if name.strip()))
+        if not names or set(names) - {"wikimedia", "mastodon", "webhook"}:
+            raise ValueError("LOG_SOURCES must select wikimedia, mastodon, and/or webhook")
+        return ",".join(names)
 
 
 class Ingester:
@@ -57,7 +61,9 @@ class Ingester:
 
     async def connect_redis(self) -> None:
         self.redis = aioredis.from_url(
-            self.settings.redis_url, decode_responses=True
+            self.settings.redis_url, decode_responses=True,
+            socket_connect_timeout=self.settings.redis_connect_timeout_seconds,
+            socket_timeout=self.settings.redis_socket_timeout_seconds,
         )
         await self.redis.ping()
 

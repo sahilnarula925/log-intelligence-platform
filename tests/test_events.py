@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 import unittest
-from shared.events import LogEvent, event_to_redis_fields, event_uuid, parse_timestamp, redis_fields_to_event
+from shared.events import InvalidEvent, LogEvent, delivery_metadata, event_to_redis_fields, event_uuid, parse_timestamp, redis_fields_to_event
 
 
 class EventValidationTests(unittest.TestCase):
@@ -29,3 +29,10 @@ class EventValidationTests(unittest.TestCase):
     def test_uuid_and_digest_ids_are_supported(self):
         self.assertEqual(event_uuid("a" * 64), event_uuid("a" * 32))
         self.assertEqual(event_uuid("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), event_uuid("a" * 32))
+
+    def test_bad_delivery_metadata_is_a_permanent_record_error(self):
+        self.assertEqual(delivery_metadata({}), (0, 0))
+        for fields in [None, {"retry_count": "NaN"}, {"retry_count": "-1"},
+                       {"retry_after": "bad"}, {"retry_after": "9999999999"}]:
+            with self.subTest(fields=fields), self.assertRaises(InvalidEvent):
+                delivery_metadata(fields)

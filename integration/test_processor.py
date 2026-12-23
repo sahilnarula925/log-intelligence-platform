@@ -83,6 +83,14 @@ class ProcessorEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         await self.processor.process_batch(self.batch([message]))
         self.processor.embed_dense_batch.assert_called_once_with([message])
 
+    async def test_corrupt_cache_does_not_quarantine_a_valid_record(self):
+        message = "[ERROR] checkout: payment timeout"
+        key = dense_cache_key(message, self.processor.settings.embedding_model)
+        self.cache[f"{self.processor.settings.vector_cache_key}:v2:{key}"] = "not JSON"
+        await self.processor.process_batch(self.batch([message]))
+        self.processor.redis.delete.assert_awaited_once()
+        self.processor.embed_dense_batch.assert_called_once_with([message])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -95,6 +95,13 @@ class Ingester:
                     break
                 except StreamFull:
                     await asyncio.sleep(delay)
+                except (ValueError, TypeError) as exc:
+                    logger.warning("[%s] rejected invalid event: %s", source.name, exc)
+                    try:
+                        await self.redis.hincrby(f"{self.settings.metrics_prefix}:invalid_ingestion", source.name, 1)
+                    except Exception:
+                        logger.exception("Failed to record invalid-ingestion metric")
+                    break
                 except Exception:
                     logger.exception("[%s] write failed; retaining event for retry", source.name)
                     await asyncio.sleep(delay)

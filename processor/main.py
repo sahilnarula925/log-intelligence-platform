@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 import uuid
 from functools import partial
@@ -27,7 +28,7 @@ from qdrant_client.models import (
 )
 from sentence_transformers import SentenceTransformer
 
-from shared.events import event_uuid, redis_fields_to_event
+from shared.events import InvalidEvent, delivery_metadata, event_uuid, redis_fields_to_event
 from shared.embeddings import dense_cache_key
 from shared.partitions import collection_name
 from shared.templates import extract_template
@@ -147,9 +148,20 @@ class Processor:
 
     async def get_cached_vector(self, cache_key: str) -> list[float] | None:
         assert self.redis is not None
-        cached = await self.redis.get(f"{self.settings.vector_cache_key}:v2:{cache_key}")
+        key = f"{self.settings.vector_cache_key}:v2:{cache_key}"
+        cached = await self.redis.get(key)
         if cached:
-            return json.loads(cached)
+            try:
+                vector = json.loads(cached)
+                dimension = self.dense_model.get_sentence_embedding_dimension() if self.dense_model else None
+                if not isinstance(vector, list) or not vector or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vector):
+                    raise ValueError("invalid cached vector")
+                if dimension is not None and len(vector) != dimension:
+                    raise ValueError("cached vector dimension mismatch")
+                return vector
+            except (ValueError, TypeError):
+                await self.redis.delete(key)
+                logger.warning("Discarded corrupt embedding cache entry")
         return None
 
     async def cache_vector(self, cache_key: str, vector: list[float]) -> None:
@@ -216,10 +228,10 @@ class Processor:
                 if moved:
                     await self.redis.hincrby(f"{self.settings.metrics_prefix}:retry_total", "count", 1)
 
-    async def process_batch(self, messages: list[tuple[str, dict[str, str]]]) -> dict:
+    async def process_batch(self, messages: list[tuple[str, dict[str, str]]], events=None) -> dict:
         assert self.redis is not None and self.qdrant is not None
 
-        events = [redis_fields_to_event(fields) for _, fields in messages]
+        events = events if events is not None else [redis_fields_to_event(fields) for _, fields in messages]
         templates = [
             extract_template(e["message"], e.get("source", "unknown")) for e in events
         ]
@@ -357,8 +369,27 @@ class Processor:
         for _, entries in result:
             messages.update(entries)
         now = int(time.time())
-        return [(msg_id, fields) for msg_id, fields in messages.items()
-                if not retry_mode or int(fields.get("retry_after", "0")) <= now]
+        ready = []
+        for msg_id, fields in messages.items():
+            try:
+                due = delivery_metadata(fields)[1]
+            except InvalidEvent:
+                due = 0  # Let handle_batch quarantine malformed delivery metadata.
+            if not retry_mode or due <= now:
+                ready.append((msg_id, fields))
+        return ready
+
+    async def quarantine(self, stream_key, group, message, reason):
+        msg_id, original = message
+        fields = dict(original or {})
+        fields.update(last_error=reason[:2000], failed_at=datetime.now(timezone.utc).isoformat(),
+                      failed_from=stream_key, invalid_event="1")
+        fields.setdefault("original_msg_id", msg_id)
+        moved = await move_pending(self.redis, stream_key, self.settings.dlq_stream_key,
+                                   group, msg_id, self.settings.consumer_name, fields)
+        if moved:
+            await self.redis.hincrby(f"{self.settings.metrics_prefix}:dlq_total", "count", 1)
+            logger.warning("Quarantined invalid event %s: %s", msg_id, reason)
 
     async def handle_batch(
         self,
@@ -367,17 +398,33 @@ class Processor:
         messages: list[tuple[str, dict[str, str]]],
     ) -> None:
         assert self.redis is not None
+        valid, events = [], []
+        for message in messages:
+            try:
+                delivery_metadata(message[1])
+                event = redis_fields_to_event(message[1])
+            except InvalidEvent as exc:
+                await self.quarantine(stream_key, group, message, f"InvalidEvent: {exc}")
+                continue
+            valid.append(message)
+            events.append(event)
+        if valid:
+            await self.process_valid_batch(stream_key, group, valid, events)
+
+    async def process_valid_batch(self, stream_key, group, messages, events):
         try:
-            completed = await self.process_batch(messages)
-            for msg_id, _ in messages:
-                info = completed.get(msg_id, {}) if isinstance(completed, dict) else {}
-                acked = await acknowledge_processed(self.redis, stream_key, group,
-                    self.settings.consumer_name, msg_id, info.get("cache_hit", False),
-                    info.get("run_id"), self.settings.metrics_prefix)
-                if acked:
-                    self.total_processed += 1
-                    self.dedup_hits += int(info.get("cache_hit", False))
+            completed = await self.process_batch(messages, events=events)
         except Exception as exc:
+            record_error = (isinstance(exc, (ValueError, TypeError)) or
+                            isinstance(exc, UnexpectedResponse) and exc.status_code in {400, 413, 422})
+            if record_error:
+                if len(messages) > 1:
+                    midpoint = len(messages) // 2
+                    await self.process_valid_batch(stream_key, group, messages[:midpoint], events[:midpoint])
+                    await self.process_valid_batch(stream_key, group, messages[midpoint:], events[midpoint:])
+                else:
+                    await self.quarantine(stream_key, group, messages[0], f"{type(exc).__name__}: {exc}")
+                return
             logger.exception(
                 "Batch processing failed (%d messages), enqueueing retry",
                 len(messages),
@@ -385,6 +432,17 @@ class Processor:
             await self.enqueue_retry(stream_key, group, messages,
                                      failure_reason=f"{type(exc).__name__}: {exc}")
             await asyncio.sleep(1)
+            return
+        # Index writes succeeded. A Redis acknowledgment outage leaves work
+        # pending for recovery, rather than manufacturing another retry copy.
+        for msg_id, _ in messages:
+            info = completed.get(msg_id, {}) if isinstance(completed, dict) else {}
+            acked = await acknowledge_processed(self.redis, stream_key, group,
+                self.settings.consumer_name, msg_id, info.get("cache_hit", False),
+                info.get("run_id"), self.settings.metrics_prefix)
+            if acked:
+                self.total_processed += 1
+                self.dedup_hits += int(info.get("cache_hit", False))
 
     async def consume_once(self) -> None:
         # Process both queues on each turn so retries cannot starve new logs.

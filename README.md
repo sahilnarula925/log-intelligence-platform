@@ -165,6 +165,14 @@ timestamp values are rejected. Event IDs, raw JSON objects, and field lengths
 are validated consistently. Wikimedia IDs use upstream IDs scoped by wiki,
 and byte deletions retain their negative sign.
 
+The processor validates each delivery before embedding. Invalid schema or retry
+metadata is quarantined individually with its error and original stream ID;
+valid neighbors continue. Record-specific encoding/payload errors are bisected
+until the offending record is isolated. Infrastructure failures retain the
+normal retry/backoff path. Failed acknowledgments leave indexed work pending for
+recovery. Feed adapters reject permanently invalid records without trapping the
+source in an infinite write-retry loop; `/stats` exposes rejection counts.
+
 ## Regression Checks
 
 Python retrieval tests run without services or model downloads:

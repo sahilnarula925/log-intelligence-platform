@@ -381,4 +381,5 @@ async def stats() -> dict[str, Any]:
         "events_indexed": await total_index_size(),
         "dedup_ratio": round(dedup_ratio, 4),
         "by_source": await state.redis.hgetall(f"{settings.metrics_prefix}:ingestion_by_source"),
+        "invalid_by_source": await state.redis.hgetall(f"{settings.metrics_prefix}:invalid_ingestion"),
     }

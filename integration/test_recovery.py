@@ -71,13 +71,16 @@ class StreamRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_replacement_reclaims_and_acknowledges_crashed_workers_log(self):
         stream, group = self.settings.redis_stream_key, self.settings.consumer_group
-        mid = await self.redis.xadd(stream, {"message": "recover me"})
+        fields = {"id": "a" * 64, "timestamp": "2026-12-18T12:00:00Z", "message": "recover me",
+                  "service": "test", "source": "webhook", "severity": "INFO", "raw": "{}"}
+        mid = await self.redis.xadd(stream, fields)
         await self.read_as_dead_worker()
         await self.redis.xclaim(stream, group, "dead-worker", 0, [mid], idle=2000)
         batch = await self.processor.read_batch(stream, group)
-        self.assertEqual(batch, [(mid, {"message": "recover me"})])
+        self.assertEqual(batch, [(mid, fields)])
         self.processor.process_batch = AsyncMock()
         await self.processor.handle_batch(stream, group, batch)
+        self.processor.process_batch.assert_awaited_once()
         self.assertEqual((await self.redis.xpending(stream, group))["pending"], 0)
 
     async def test_active_work_is_not_reclaimed(self):

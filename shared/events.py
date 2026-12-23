@@ -22,6 +22,22 @@ class LogEvent:
     raw: dict[str, Any]
 
 
+class InvalidEvent(ValueError):
+    """A permanent record/schema error that should not retry a whole batch."""
+
+
+def delivery_metadata(fields):
+    if not isinstance(fields, dict):
+        raise InvalidEvent("stream entry is missing")
+    values = []
+    for name, maximum in [("retry_count", 100000), ("retry_after", 4102444800)]:
+        value = fields.get(name, "0")
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,10}", value) or int(value) > maximum:
+            raise InvalidEvent(f"invalid {name}")
+        values.append(int(value))
+    return tuple(values)
+
+
 def parse_timestamp(ts: Any) -> datetime:
     if isinstance(ts, datetime):
         parsed = ts
@@ -78,7 +94,10 @@ def event_to_redis_fields(event: LogEvent) -> dict[str, str]:
 
 
 def redis_fields_to_event(fields: dict[str, str]) -> dict[str, Any]:
-    event = validate_log_event(LogEvent(id=fields["id"], timestamp=parse_timestamp(fields["timestamp"]),
-        service=fields["service"], severity=fields["severity"], message=fields["message"],
-        source=fields.get("source", "unknown"), raw=json.loads(fields.get("raw", "{}"))))
+    try:
+        event = validate_log_event(LogEvent(id=fields["id"], timestamp=parse_timestamp(fields["timestamp"]),
+            service=fields["service"], severity=fields["severity"], message=fields["message"],
+            source=fields.get("source", "unknown"), raw=json.loads(fields.get("raw", "{}"))))
+    except (KeyError, ValueError, TypeError, OverflowError, OSError) as exc:
+        raise InvalidEvent(str(exc)) from exc
     return {key: getattr(event, key) for key in ("id", "timestamp", "service", "severity", "message", "source", "raw")}

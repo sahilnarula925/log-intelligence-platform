@@ -11,6 +11,7 @@ concurrency:
 
 jobs:
   retrieval:
+    if: github.event.deleted != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -18,9 +19,9 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m unittest discover -s tests -v
-      - run: python .github/tests/test_fresh_release.py
       - run: python -m compileall -q api ingester processor shared
   dashboard:
+    if: github.event.deleted != true
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -35,6 +36,7 @@ jobs:
       - run: npm ci
       - run: npm test
   processor:
+    if: github.event.deleted != true
     runs-on: ubuntu-latest
     services:
       redis:
@@ -54,6 +56,7 @@ jobs:
           --entrypoint python log-processor:test
           -m unittest discover -s integration -v
   ingester:
+    if: github.event.deleted != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -63,6 +66,7 @@ jobs:
           --entrypoint python log-ingester:test
           -m unittest discover -s ingester_tests -v
   api:
+    if: github.event.deleted != true
     runs-on: ubuntu-latest
     services:
       redis:

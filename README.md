@@ -1,14 +1,15 @@
 # Log Intelligence Platform
 
-Foundation improvements are being prepared as six separately tested milestones:
-benchmark repair, durable metrics, retention, validation, configuration, and
-malformed-event isolation. The December 19–24, 2026 rollout publishes one
-milestone per day. GitHub-hosted wait timers perform the delayed updates; the
-laptop does not need to remain online. Each update requires passing CI and the
-expected previous milestone on `master`, and uses a standard runner in this
-public repository with no paid service or artifact storage.
+Ingest logs from Wikimedia, Mastodon, or your own applications, then search them
+by meaning and keywords. The dashboard combines hybrid search, event details,
+surrounding logs, live processing stats, and retry/dead-letter management.
 
-Semantic log search over Wikimedia events, Mastodon posts, and webhook logs — streaming ingestion, content-based embedding reuse, and hybrid dense+sparse search.
+- Filter searches by time, source, and severity, including DEBUG.
+- Expand a result to inspect its original JSON and nearby events.
+- Inspect failed deliveries and replay dead letters after fixing the cause.
+- Recover interrupted processing with durable counters and pending-message recovery.
+- Bound stored history with configurable retention, and isolate malformed events
+  without stopping valid logs.
 
 ## Architecture
 
@@ -40,8 +41,13 @@ Semantic log search over Wikimedia events, Mastodon posts, and webhook logs — 
 
 ## Quickstart
 
+Requires Docker with Compose v2.24 or newer.
+
 ```bash
-docker-compose up --build
+cp .env.example .env
+# Optional: edit .env to choose sources, ports, and retention settings.
+docker compose up --build -d
+docker compose logs -f processor  # Ctrl-C stops log output, not the services.
 ```
 
 | Service    | URL                        |
@@ -51,7 +57,15 @@ docker-compose up --build
 | Qdrant UI  | http://localhost:6333/dashboard |
 | Redis      | localhost:6379             |
 
-Wait ~2 minutes for models to download and events to accumulate, then open the dashboard and search.
+The first startup downloads embedding models and may take a few minutes. Open
+http://localhost:3000 once the services are ready. Interactive API documentation
+is available at http://localhost:8000/docs.
+
+By default, Wikimedia and Mastodon supply sample traffic alongside the webhook.
+To use only your own logs, set `LOG_SOURCES=webhook` in `.env` and restart with
+`docker compose up -d`. Send a log as shown below, then search for its message.
+
+Stop the stack with `docker compose down`; its named volumes preserve stored data.
 
 ### Example search
 
@@ -111,11 +125,11 @@ Processors reclaim stale pending entries on both raw and retry streams with `XAU
 
 Retry/DLQ transfer checks ownership and appends to the destination before acknowledging the source in one Redis operation. Future retries remain pending until due, and fresh logs receive processing time on every iteration. Delivery is at least once: a crash after indexing can replay a point, whose stable ID makes the Qdrant upsert idempotent. A timed-out HTTP write may also have reached Redis; reuse the original explicit timestamp, service, and message when retrying the same request. This is not a general idempotency-key API.
 
-Redis persistence still determines host-crash durability. Compose enables AOF with Redis's default fsync policy; an HTTP success is a Redis acknowledgment, not a promise that data has already been fsynced. Retry/DLQ history and Qdrant partitions still need a separate long-term retention policy.
+Redis persistence determines host-crash durability. Compose enables AOF with Redis's default fsync policy; an HTTP success is a Redis acknowledgment, not a promise that data has already been fsynced. Automatic retention bounds stored history as described below; backups remain separate.
 
 ## Benchmark
 
-With the stack running and at least a few thousand events ingested:
+With the stack running:
 
 ```bash
 pip install -r requirements-benchmark.txt
@@ -134,6 +148,8 @@ Use `--count 500 --rate 200 --queries 20 --timeout 120` to choose a workload.
 keep diagnostic data, and the default keeps successful run data as well. Cache
 hits are reported only when scoped run counters are available.
 
+## Processing Metrics
+
 Completion counters are durable Redis increments committed with each owned
 stream acknowledgment. Restarts and multiple workers do not overwrite totals;
 repeating an acknowledgment does not count it twice. They count successful
@@ -141,6 +157,8 @@ deliveries (including explicit replays), not distinct Qdrant point IDs. Benchmar
 run counters expire after 24 hours. Health distinguishes retained stream history
 from pending/undelivered backlog and reports ingestion rate for the last complete
 minute. `METRICS_PREFIX` must match across services and the benchmark.
+
+## Retention
 
 Retention runs every five minutes under a Redis lease. Defaults keep log
 partitions and dead letters for 30 days, acknowledged raw history for 24 hours,
@@ -150,11 +168,18 @@ are never removed by history cleanup. Replay markers are deleted atomically with
 their expired dead-letter entries and are otherwise retained.
 
 Review these settings before starting with existing data. Use
-`python -m processor.maintenance --dry-run` in the processor image to preview
-expired partitions without deleting anything. `RETENTION_ENABLED=false` disables
+the following command to preview expired partitions without deleting anything:
+
+```bash
+docker compose exec processor python -m processor.maintenance --dry-run
+```
+
+`RETENTION_ENABLED=false` disables
 automatic sweeps; vector keys still have individual TTLs. Only strictly named,
 wholly expired time partitions are dropped, and the legacy collection is cleaned
 by its timestamp filter. Existing unbounded cache hashes receive a migration TTL.
+
+## Input Validation and Failure Isolation
 
 Search inputs are bounded: query text is 1–4096 characters, time windows are
 positive and at most 168 hours, result limits are 1–100, and source/severity
@@ -229,7 +254,16 @@ Copy the example and edit `.env` to override defaults:
 cp .env.example .env
 ```
 
-Key variables: `REDIS_URL`, `QDRANT_URL`, `BATCH_SIZE`, `EMBED_BATCH_SIZE`, `RRF_K`.
+Common settings:
+
+- `LOG_SOURCES`: comma-separated `wikimedia`, `mastodon`, and/or `webhook`.
+- `API_PORT`, `WEBHOOK_PORT`, `FRONTEND_PORT`: service access ports.
+- `BATCH_SIZE`, `EMBED_BATCH_SIZE`: processing and embedding batch sizes.
+- `LOG_RETENTION_HOURS`, `DLQ_HISTORY_HOURS`: indexed log and dead-letter retention.
+- `REDIS_URL`, `QDRANT_URL`: backing services; the example uses Compose service names.
+- `RRF_K`: dense/keyword rank fusion tuning.
+
+See [.env.example](.env.example) for defaults and additional settings.
 
 The shared settings model validates URL schemes, distinct stream/replay keys,
 partition granularity, field lengths, and timeouts. Error messages redact input
